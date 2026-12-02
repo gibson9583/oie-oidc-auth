@@ -8,8 +8,8 @@ This extension adds OpenID Connect single sign-on to the OIE web administrator. 
 
 ## Requirements
 
-- OIE 4.6.0.
-- OIE web administrator 1.3.1 or newer. Older releases submit a placeholder username with the SSO ticket, which this release refuses (see *Sign-in flow*).
+- OIE 4.6.0 or 4.7.0.
+- OIE web administrator 1.4.0 or newer for browser SSO. When the web administrator is the copy embedded in the engine, that means Web Support 1.4.0 or newer. Web administrator 1.3.0 and older submit a placeholder username with the SSO ticket, which this release refuses (see *Sign-in flow*). Update the web administrator before this extension.
 - A confidential client at an OpenID Connect provider. You need its client ID and client secret.
 - The redirect URI `<web-administrator-url>/oidc/callback`, registered at the provider.
 - Optional: the role-based-access-control (RBAC) extension. Role assignment needs it. Read *Just-in-time users* before you enable user creation without it.
