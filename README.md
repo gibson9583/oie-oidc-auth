@@ -113,7 +113,6 @@ Rules that apply to this flow:
 ### Token validation
 
 - The discovery URL, the `jwks_uri`, the authorization endpoint, and the token endpoint must use HTTPS. Plain HTTP is accepted for `localhost` only.
-- The discovery URL must end with `/.well-known/openid-configuration`, and the document's `issuer` must equal the URL without that suffix (OpenID Connect Discovery §4.3). A trailing slash on the issuer is ignored.
 - The engine keeps the discovery document for `jwks-cache-ttl-seconds`.
 - The engine keeps the key set for `jwks-cache-ttl-seconds`. It fetches the key set with a ten-second timeout and a one-megabyte limit. An unknown key ID causes one new fetch at most every thirty seconds.
 - The token algorithm must be in `allowed-algorithms`. The engine never accepts `HS*` or `none`.
