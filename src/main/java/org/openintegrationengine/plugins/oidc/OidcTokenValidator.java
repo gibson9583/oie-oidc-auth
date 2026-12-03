@@ -7,6 +7,8 @@
 package org.openintegrationengine.plugins.oidc;
 
 import java.net.URL;
+import java.time.Duration;
+import java.util.function.LongSupplier;
 
 import com.nimbusds.jose.JOSEObjectType;
 import com.nimbusds.jose.JWSAlgorithm;
@@ -23,6 +25,7 @@ import com.nimbusds.jose.util.ResourceRetriever;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
 import com.nimbusds.jwt.proc.BadJWTException;
+import com.nimbusds.jwt.proc.DefaultJWTClaimsVerifier;
 import com.nimbusds.jwt.proc.DefaultJWTProcessor;
 
 /**
@@ -40,6 +43,9 @@ import com.nimbusds.jwt.proc.DefaultJWTProcessor;
  */
 public final class OidcTokenValidator {
 
+    /** Shared with the startup cutoff so a new replay cache is safe under any configured skew. */
+    static final Duration MAX_DIRECT_ISSUE_TIME_LEAD = Duration.ofSeconds(60);
+
     /** Same bounds as discovery: a key set is kilobytes, and a cloud provider is not 500 ms away. */
     private static final int JWKS_TIMEOUT_MILLIS = 10_000;
     private static final int JWKS_MAX_BYTES = 1024 * 1024;
@@ -53,25 +59,24 @@ public final class OidcTokenValidator {
      */
     private static final JOSEObjectTypeVerifier<SecurityContext> ID_TOKEN_TYPES = DefaultJOSEObjectTypeVerifier.JWT;
 
-    /**
-     * What a token on the direct path may say: {@code at+jwt} or its media
-     * type spelling (RFC 9068 §2.1 and §4), {@code JWT}, or nothing. The
-     * audience rule in {@link #validateAccessToken(String)} is what keeps an
-     * ID token off this path, so the type is informative here rather than
-     * the gate.
-     */
+    /** RFC 9068 §4 requires an explicit access-token type even when the audience matches. */
     private static final JOSEObjectTypeVerifier<SecurityContext> ACCESS_TOKEN_TYPES =
-            new DefaultJOSEObjectTypeVerifier<>(JOSEObjectType.JWT, new JOSEObjectType("at+jwt"),
-                    new JOSEObjectType("application/at+jwt"), null);
+            new DefaultJOSEObjectTypeVerifier<>(new JOSEObjectType("at+jwt"), new JOSEObjectType("application/at+jwt"));
 
     private final OidcConfig config;
     private final DiscoveryClient discovery;
+    private final LongSupplier clock;
     private String jwksUri;
     private JWKSource<SecurityContext> jwks;
 
     public OidcTokenValidator(OidcConfig config, DiscoveryClient discovery) {
+        this(config, discovery, System::currentTimeMillis);
+    }
+
+    OidcTokenValidator(OidcConfig config, DiscoveryClient discovery, LongSupplier clock) {
         this.config = config;
         this.discovery = discovery;
+        this.clock = clock;
     }
 
     /** The issuer this validator's discovery has seen, or null. Never fetches. */
@@ -99,11 +104,11 @@ public final class OidcTokenValidator {
     }
 
     /**
-     * An ID token from this engine's own sign-in: {@link #verify(String)},
-     * then audience and {@code azp} per OIDC Core 3.1.3.7.
+     * An ID token from this engine's own sign-in, including the audience and
+     * {@code azp} checks from OIDC Core 3.1.3.7.
      */
     public JWTClaimsSet validate(String token) throws Exception {
-        JWTClaimsSet claims = verify(token, ID_TOKEN_TYPES);
+        JWTClaimsSet claims = verify(token, ID_TOKEN_TYPES, config.clockSkewSeconds());
         if (!claims.getAudience().contains(config.clientId())) {
             throw new BadJWTException("issuer or audience rejected");
         }
@@ -117,33 +122,31 @@ public final class OidcTokenValidator {
     }
 
     /**
-     * A JWT access token presented as {@code oidc:jwt:}, validated the way a
-     * resource server validates one (RFC 9068 §4): {@link #verify}, then
-     * {@code aud} must name this engine ({@code jwt.audience}, never the client
-     * id, so an ordinary ID token is not a password), {@code jti} must be
-     * present so the token can be spent once, {@code exp - iat} must be at
-     * most {@code jwt.max-lifetime-seconds} (a token for this engine is
-     * obtained right before use), and when {@code jwt.allowed-clients} is set,
-     * {@code client_id} must be one of them: only those clients may obtain a
-     * token that signs in here.
+     * Validates an RFC 9068 bearer access token for this engine. The password
+     * interface receives no proof of possession for a sender-constrained token.
+     * The token must identify its client, satisfy any configured client allowlist,
+     * and carry a unique ID for one-time use.
      */
     public JWTClaimsSet validateAccessToken(String token) throws Exception {
-        JWTClaimsSet claims = verify(token, ACCESS_TOKEN_TYPES);
+        long issueTimeTolerance = Math.min(config.clockSkewSeconds(), MAX_DIRECT_ISSUE_TIME_LEAD.getSeconds());
+        JWTClaimsSet claims = verify(token, ACCESS_TOKEN_TYPES, issueTimeTolerance);
         if (!claims.getAudience().contains(config.jwtAudience())) {
             throw new BadJWTException("audience rejected");
+        }
+        if (claims.getClaims().containsKey("cnf")) {
+            throw new BadJWTException("sender-constrained tokens require proof of possession");
         }
         if (claims.getJWTID() == null || claims.getJWTID().isBlank()) {
             throw new BadJWTException("jti required");
         }
-        long lifetime = claims.getExpirationTime().getTime() - claims.getIssueTime().getTime();
-        if (lifetime > config.jwtMaxLifetimeSeconds() * 1000L) {
+        long issuedAt = claims.getIssueTime().getTime();
+        if (claims.getExpirationTime().getTime() > afterSeconds(issuedAt, config.jwtMaxLifetimeSeconds())) {
             throw new BadJWTException("token lifetime rejected");
         }
-        if (!config.jwtAllowedClients().isEmpty()) {
-            String clientId = claims.getStringClaim("client_id");
-            if (clientId == null || !config.jwtAllowedClients().contains(clientId)) {
-                throw new BadJWTException("client_id rejected");
-            }
+        String clientId = claims.getStringClaim("client_id");
+        if (clientId == null || clientId.isBlank()
+                || (!config.jwtAllowedClients().isEmpty() && !config.jwtAllowedClients().contains(clientId))) {
+            throw new BadJWTException("client_id rejected");
         }
         return claims;
     }
@@ -154,7 +157,8 @@ public final class OidcTokenValidator {
      * the discovered issuer, and an exp/iat/nbf window with skew. Audience is
      * the caller's rule.
      */
-    private JWTClaimsSet verify(String token, JOSEObjectTypeVerifier<SecurityContext> allowedTypes) throws Exception {
+    private JWTClaimsSet verify(String token, JOSEObjectTypeVerifier<SecurityContext> allowedTypes,
+            long issueTimeToleranceSeconds) throws Exception {
         DiscoveryClient.Metadata metadata = discovery.get(config);
         SignedJWT parsed = SignedJWT.parse(token);
         String alg = parsed.getHeader().getAlgorithm().getName();
@@ -175,27 +179,30 @@ public final class OidcTokenValidator {
         if (claims.getExpirationTime() == null || claims.getIssueTime() == null) {
             throw new BadJWTException("token lifetime rejected");
         }
-        long now = System.currentTimeMillis();
-        long skewMillis = config.clockSkewSeconds() * 1000L;
+        long now = clock.getAsLong();
         boolean notYetValid = claims.getNotBeforeTime() != null
-                && claims.getNotBeforeTime().getTime() > now + skewMillis;
-        boolean issuedInFuture = claims.getIssueTime().getTime() > now + skewMillis;
+                && claims.getNotBeforeTime().getTime() > afterSeconds(now, config.clockSkewSeconds());
+        boolean issuedInFuture = claims.getIssueTime().getTime() > afterSeconds(now, issueTimeToleranceSeconds);
         if (now > acceptedUntilMillis(claims, config) || notYetValid || issuedInFuture) {
             throw new BadJWTException("token lifetime rejected");
         }
         return claims;
     }
 
-    /**
-     * The last instant {@link #validate(String)} accepts this token:
-     * {@code min(exp, iat + maxAge) + skew}. The replay cache keeps a spent
-     * token's record until then, so both windows come from this one place.
-     * Requires {@code exp} and {@code iat}, which validation guarantees.
-     */
+    /** Upper bound on acceptance under the current age and skew policy. */
     static long acceptedUntilMillis(JWTClaimsSet claims, OidcConfig config) {
-        return Math.min(claims.getExpirationTime().getTime(),
-                claims.getIssueTime().getTime() + config.maxTokenAgeSeconds() * 1000L)
-                + config.clockSkewSeconds() * 1000L;
+        long ageLimit = afterSeconds(claims.getIssueTime().getTime(), config.maxTokenAgeSeconds());
+        long policyLimit = afterSeconds(Math.min(claims.getExpirationTime().getTime(), ageLimit), config.clockSkewSeconds());
+        return Math.min(policyLimit, replayRetentionUntilMillis(claims));
+    }
+
+    /** Nimbus enforces this expiration bound independently of any live policy change. */
+    static long replayRetentionUntilMillis(JWTClaimsSet claims) {
+        return afterSeconds(claims.getExpirationTime().getTime(), DefaultJWTClaimsVerifier.DEFAULT_MAX_CLOCK_SKEW_SECONDS);
+    }
+
+    private static long afterSeconds(long epochMillis, long seconds) {
+        return Math.addExact(epochMillis, Math.multiplyExact(seconds, 1000L));
     }
 
     /** One cached remote JWKS per URI; rebuilt only if discovery moves it. */

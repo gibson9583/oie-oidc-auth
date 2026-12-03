@@ -83,18 +83,15 @@ public record OidcConfig(boolean enabled, String discoveryUrl, String clientId, 
         boolean jwtEnabled = bool(p, "jwt.enabled");
         String jwtAudience = value(p, "jwt.audience").trim();
         Set<String> jwtAllowedClients = csv(value(p, "jwt.allowed-clients"));
-        // A jwt: token is an RFC 9068 access token addressed to this engine as
-        // a resource server. Its audience must be its own: with the client id,
-        // every ID token the provider issues for an ordinary sign-in, on any
-        // engine sharing the client, would also be accepted as a password.
+        // Direct access tokens have a dedicated resource audience, separate from
+        // the OIDC client receiving browser ID tokens.
         if (enabled && jwtEnabled) {
             if (jwtAudience.isEmpty()) {
                 throw new IllegalArgumentException("jwt.audience is required when jwt.enabled is true. Set it to an "
                         + "identifier for this engine alone, e.g. its URL, and have the issuer put it in aud.");
             }
             if (jwtAudience.equals(clientId)) {
-                throw new IllegalArgumentException("jwt.audience must differ from client-id, or every ID token "
-                        + "issued to the client would be accepted as a jwt: password.");
+                throw new IllegalArgumentException("jwt.audience must differ from client-id. Use a dedicated engine resource audience.");
             }
             if (jwtMaxLifetime <= 0) {
                 throw new IllegalArgumentException("jwt.max-lifetime-seconds must be positive");
@@ -199,7 +196,12 @@ public record OidcConfig(boolean enabled, String discoveryUrl, String clientId, 
     }
 
     private static long number(Properties p, String key) {
-        return Long.parseLong(value(p, key));
+        String raw = value(p, key);
+        try {
+            return Long.parseLong(raw.trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(key + " must be a whole number, but was \"" + raw + "\"", e);
+        }
     }
 
     /**
@@ -216,14 +218,7 @@ public record OidcConfig(boolean enabled, String discoveryUrl, String clientId, 
             }
             switch (key.kind()) {
                 case BOOLEAN -> PolicySchema.parseBoolean(key.name(), raw);
-                case NUMBER -> {
-                    try {
-                        Long.parseLong(raw.trim());
-                    } catch (NumberFormatException e) {
-                        throw new IllegalArgumentException(
-                                key.name() + " must be a whole number, but was \"" + raw + "\"");
-                    }
-                }
+                case NUMBER -> number(p, key.name());
                 case ENUM -> {
                     if (!key.choices().contains(raw.trim())) {
                         throw new IllegalArgumentException(key.name() + " must be one of "
