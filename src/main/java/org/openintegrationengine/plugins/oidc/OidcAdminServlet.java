@@ -67,7 +67,7 @@ public final class OidcAdminServlet extends MirthServlet implements OidcAdminSer
     @DontCheckAuthorized
     public String publicConfiguration() throws ClientException {
         ObjectNode out = JSON.createObjectNode();
-        OidcConfig config = OidcAuthorizationPlugin.currentConfig();
+        OidcConfig config = OidcAuthorizationPlugin.currentPolicy().config();
         // The kill switch counts here, not just at login. It is checked per
         // authorization attempt, so without this the web login screen kept
         // offering the SSO button — advertising a path where every attempt is
@@ -90,8 +90,9 @@ public final class OidcAdminServlet extends MirthServlet implements OidcAdminSer
     @DontCheckAuthorized
     public String start(String body) throws ClientException {
         try {
-            OidcConfig config = OidcAuthorizationPlugin.currentConfig();
-            OidcTokenValidator validator = OidcAuthorizationPlugin.currentValidator();
+            OidcAuthorizationPlugin.Policy policy = OidcAuthorizationPlugin.currentPolicy();
+            OidcConfig config = policy.config();
+            OidcTokenValidator validator = policy.validator();
             if (OidcAuthorizationPlugin.killSwitchActive() || config == null || !config.enabled() || validator == null) {
                 return result(false, "SSO is disabled on this engine.");
             }
@@ -114,17 +115,17 @@ public final class OidcAdminServlet extends MirthServlet implements OidcAdminSer
     @DontCheckAuthorized
     public String callback(String body) throws ClientException {
         String sealed = transactionCookie();
-        OidcConfig config = OidcAuthorizationPlugin.currentConfig();
+        OidcAuthorizationPlugin plugin = OidcAuthorizationPlugin.instance;
+        OidcAuthorizationPlugin.Policy policy = plugin == null ? OidcAuthorizationPlugin.Policy.EMPTY : plugin.policy();
+        OidcConfig config = policy.config();
         // One attempt per seal, whatever happens next: a cookie that survived a
         // failure could otherwise be retried with a different code.
         clearTransactionCookie(config);
         try {
             THROTTLE.hit(FlowThrottle.clientOf(request.getHeader("X-Forwarded-For"), request.getRemoteAddr()),
                     System.currentTimeMillis());
-            OidcTokenValidator validator = OidcAuthorizationPlugin.currentValidator();
-            LoginTicketStore tickets = OidcAuthorizationPlugin.currentTickets();
-            if (OidcAuthorizationPlugin.killSwitchActive() || config == null || !config.enabled() || validator == null
-                    || tickets == null) {
+            OidcTokenValidator validator = policy.validator();
+            if (OidcAuthorizationPlugin.killSwitchActive() || config == null || !config.enabled() || validator == null) {
                 return result(false, "SSO is disabled on this engine.");
             }
             JsonNode in = flowBody(body);
@@ -137,7 +138,7 @@ public final class OidcAdminServlet extends MirthServlet implements OidcAdminSer
             long now = System.currentTimeMillis();
             ObjectNode out = JSON.createObjectNode();
             out.put("ok", true);
-            out.put("ticket", tickets.issue(done.idToken(), now));
+            out.put("ticket", plugin.tickets().issue(done.idToken(), now));
             out.put("returnPath", done.returnPath());
             out.put("username", done.username());
             return out.toString();
@@ -194,7 +195,8 @@ public final class OidcAdminServlet extends MirthServlet implements OidcAdminSer
     public String configuration() throws ClientException {
         try {
             // Live policy + operator pins — what the engine actually enforces.
-            Properties effective = OidcConfigLoader.withOverrides(OidcAuthorizationPlugin.currentProperties());
+            OidcAuthorizationPlugin.Policy policy = OidcAuthorizationPlugin.currentPolicy();
+            Properties effective = OidcConfigLoader.withOverrides(policy.stored());
             ObjectNode out = toNode(effective);
             // A secret is never echoed. The tab shows the mask, and merge() below
             // treats the mask coming back as "leave it".
@@ -210,7 +212,7 @@ public final class OidcAdminServlet extends MirthServlet implements OidcAdminSer
             // policy the engine rejected at load. Prefixed so they cannot
             // collide with a policy key, and stripped again on save.
             out.put("_killSwitch", OidcAuthorizationPlugin.killSwitchActive());
-            String error = OidcAuthorizationPlugin.currentError();
+            String error = policy.error();
             if (error != null) {
                 out.put("_error", error);
             }
@@ -224,7 +226,7 @@ public final class OidcAdminServlet extends MirthServlet implements OidcAdminSer
             // must match the token's iss byte for byte; deriving it from the
             // discovery URL is wrong for some providers, so the tab only ever
             // offers this — and offers nothing before the engine knows.
-            String issuer = OidcAuthorizationPlugin.currentIssuer();
+            String issuer = policy.cachedIssuer();
             if (issuer != null) {
                 out.put("_issuer", issuer);
             }
@@ -258,9 +260,11 @@ public final class OidcAdminServlet extends MirthServlet implements OidcAdminSer
     @Override
     public void configuration(String body) throws ClientException {
         try {
-            // The ONLY route to saveAndApply, and merge() validates, so a policy
-            // the engine would reject cannot reach the property store.
-            OidcConfigLoader.saveAndApply(merge(OidcAuthorizationPlugin.currentProperties(), body));
+            OidcAuthorizationPlugin plugin = OidcAuthorizationPlugin.instance;
+            if (plugin == null) {
+                throw new IllegalStateException("The OIDC extension has not been initialized by the engine");
+            }
+            plugin.saveConfiguration(body);
         } catch (Exception e) {
             throw failure("save", e);
         }
@@ -304,7 +308,7 @@ public final class OidcAdminServlet extends MirthServlet implements OidcAdminSer
             incoming.remove(key);
         }
         properties.putAll(incoming);
-        OidcConfig.from(properties);   // validate BEFORE persisting
+        OidcConfig.from(OidcConfigLoader.withOverrides(properties));
         return properties;
     }
 

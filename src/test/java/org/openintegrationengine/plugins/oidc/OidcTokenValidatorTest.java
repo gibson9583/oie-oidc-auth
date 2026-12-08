@@ -12,6 +12,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.io.OutputStream;
 import java.math.BigInteger;
@@ -30,6 +32,9 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import com.mirth.connect.model.LoginStatus.Status;
+import com.mirth.connect.model.User;
+import com.mirth.connect.server.controllers.UserController;
 import com.nimbusds.jose.JOSEObjectType;
 import com.nimbusds.jose.JWSAlgorithm;
 import com.nimbusds.jose.JWSHeader;
@@ -42,8 +47,10 @@ import com.nimbusds.jose.jwk.JWKSet;
 import com.nimbusds.jose.jwk.RSAKey;
 import com.nimbusds.jose.jwk.gen.ECKeyGenerator;
 import com.nimbusds.jose.jwk.gen.RSAKeyGenerator;
+import com.nimbusds.jose.proc.BadJOSEException;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
+import com.nimbusds.jwt.proc.BadJWTException;
 import com.sun.net.httpserver.HttpServer;
 
 /**
@@ -193,26 +200,47 @@ class OidcTokenValidatorTest {
 
     /** With {@code jwt.allowed-clients} set; null for unset. */
     private static OidcTokenValidator grantValidator(String allowedClients) {
-        Properties p = policy();
-        p.setProperty("jwt.enabled", "true");
-        p.setProperty("jwt.audience", ENGINE);
+        Properties p = grantPolicy();
         if (allowedClients != null) {
             p.setProperty("jwt.allowed-clients", allowedClients);
         }
         return new OidcTokenValidator(OidcConfig.from(p), new DiscoveryClient());
     }
 
+    private static Properties grantPolicy() {
+        Properties p = policy();
+        p.setProperty("jwt.enabled", "true");
+        p.setProperty("jwt.audience", ENGINE);
+        return p;
+    }
+
     private static JWTClaimsSet.Builder grant() {
         Date now = new Date();
         return new JWTClaimsSet.Builder()
                 .issuer(issuer).audience(ENGINE).subject("subject-1").jwtID("grant-1")
+                .claim("client_id", "launcher")
                 .issueTime(now).expirationTime(new Date(now.getTime() + 120_000));
     }
 
     @Test
-    void acceptsAGrantAddressedToThisEngine() throws Exception {
-        assertEquals("grant-1", grantValidator().validateAccessToken(sign(grant().build(), signingKey)).getJWTID());
-        assertDoesNotThrow(() -> grantValidator().validateAccessToken(sign(grant().build(), signingKey, "JWT")));
+    void requiresAnAccessTokenTypeEvenWhenAudiencesOverlap() throws Exception {
+        JWTClaimsSet claims = grant().audience(List.of("client", ENGINE)).claim("azp", "client").build();
+        OidcTokenValidator validator = grantValidator();
+        for (String type : new String[] {null, "JWT"}) {
+            String idToken = sign(claims, signingKey, type);
+            assertDoesNotThrow(() -> validator.validate(idToken));
+            assertThrows(BadJOSEException.class, () -> validator.validateAccessToken(idToken));
+        }
+    }
+
+    @Test
+    void refusesSenderConstrainedAccessTokensOnThePasswordInterface() throws Exception {
+        OidcTokenValidator validator = grantValidator();
+        for (Map<String, String> confirmation : List.of(Map.of("jkt", "key-thumbprint"),
+                Map.of("x5t#S256", "certificate-thumbprint"), Map.<String, String>of())) {
+            String token = sign(grant().claim("cnf", confirmation).build(), signingKey, "at+jwt");
+            assertThrows(BadJWTException.class, () -> validator.validateAccessToken(token));
+        }
     }
 
     /**
@@ -232,20 +260,21 @@ class OidcTokenValidatorTest {
 
     /**
      * {@code jwt.allowed-clients} narrows who may obtain a token that signs in
-     * here. Unset, the provider's audience decision stands alone; set, the
-     * token's {@code client_id} (RFC 9068 §2.2) must be listed, and a token
-     * without one is refused.
+     * here. Every token identifies its client (RFC 9068 §2.2). A configured
+     * allowlist additionally restricts which of those clients may sign in.
      */
     @Test
     void anAccessTokenMustComeFromAnAllowedClientWhenTheListIsSet() throws Exception {
         String fromLauncher = sign(grant().claim("client_id", "launcher").build(), signingKey, "at+jwt");
         String fromOther = sign(grant().claim("client_id", "other-app").build(), signingKey, "at+jwt");
-        String anonymous = sign(grant().build(), signingKey, "at+jwt");
+        String anonymous = sign(grant().claim("client_id", null).build(), signingKey, "at+jwt");
+        String blankClient = sign(grant().claim("client_id", " ").build(), signingKey, "at+jwt");
 
         OidcTokenValidator unrestricted = grantValidator();
         assertDoesNotThrow(() -> unrestricted.validateAccessToken(fromLauncher));
         assertDoesNotThrow(() -> unrestricted.validateAccessToken(fromOther));
-        assertDoesNotThrow(() -> unrestricted.validateAccessToken(anonymous));
+        assertThrows(BadJWTException.class, () -> unrestricted.validateAccessToken(anonymous));
+        assertThrows(BadJWTException.class, () -> unrestricted.validateAccessToken(blankClient));
 
         OidcTokenValidator restricted = grantValidator("launcher, portal-core");
         assertDoesNotThrow(() -> restricted.validateAccessToken(fromLauncher));
@@ -265,36 +294,101 @@ class OidcTokenValidatorTest {
         String idToken = sign(claims().jwtID("id-1").build(), signingKey);
         assertDoesNotThrow(() -> grantValidator().validate(idToken));
         assertThrows(Exception.class, () -> grantValidator().validateAccessToken(idToken));
-        assertThrows(Exception.class, () -> grantValidator().validate(sign(grant().build(), signingKey)));
+        assertThrows(Exception.class, () -> grantValidator().validate(sign(grant().build(), signingKey, "at+jwt")));
     }
 
     @Test
     void aGrantForAnotherEngineIsRejected() {
         assertThrows(Exception.class, () -> grantValidator()
-                .validateAccessToken(sign(grant().audience("https://other-engine.example").build(), signingKey)));
+                .validateAccessToken(sign(grant().audience("https://other-engine.example").build(), signingKey, "at+jwt")));
     }
 
     @Test
     void aGrantWithoutAJtiIsRejected() {
-        assertThrows(Exception.class, () -> grantValidator().validateAccessToken(sign(grant().jwtID(null).build(), signingKey)));
-        assertThrows(Exception.class, () -> grantValidator().validateAccessToken(sign(grant().jwtID(" ").build(), signingKey)));
+        assertThrows(Exception.class, () -> grantValidator().validateAccessToken(sign(grant().jwtID(null).build(), signingKey, "at+jwt")));
+        assertThrows(Exception.class, () -> grantValidator().validateAccessToken(sign(grant().jwtID(" ").build(), signingKey, "at+jwt")));
     }
 
     /** exp − iat is capped by jwt.max-lifetime-seconds (120 by default). */
     @Test
     void aGrantLivingLongerThanTheMaximumIsRejected() throws Exception {
         Date now = new Date();
-        String atLimit = sign(grant().issueTime(now).expirationTime(new Date(now.getTime() + 120_000)).build(), signingKey);
-        String over = sign(grant().issueTime(now).expirationTime(new Date(now.getTime() + 121_000)).build(), signingKey);
+        String atLimit = sign(grant().issueTime(now).expirationTime(new Date(now.getTime() + 120_000)).build(), signingKey, "at+jwt");
+        String over = sign(grant().issueTime(now).expirationTime(new Date(now.getTime() + 121_000)).build(), signingKey, "at+jwt");
         assertDoesNotThrow(() -> grantValidator().validateAccessToken(atLimit));
         assertThrows(Exception.class, () -> grantValidator().validateAccessToken(over));
     }
 
     @Test
+    void capsDirectIssueTimeLeadWhileBrowserUsesTheConfiguredSkew() throws Exception {
+        Properties policy = grantPolicy();
+        policy.setProperty("clock-skew-seconds", "120");
+        long now = System.currentTimeMillis() / 1000 * 1000;
+        OidcTokenValidator validator = new OidcTokenValidator(OidcConfig.from(policy), new DiscoveryClient(), () -> now);
+        Date atDirectLimit = new Date(now + 60_000);
+        Date withinBrowserTolerance = new Date(now + 61_000);
+
+        String atLimit = sign(grant().issueTime(atDirectLimit).build(), signingKey, "at+jwt");
+        String aboveLimit = sign(grant().issueTime(withinBrowserTolerance).build(), signingKey, "at+jwt");
+        String idToken = sign(claims().issueTime(withinBrowserTolerance).claim("nonce", "browser-sign-in").build(), signingKey);
+        assertDoesNotThrow(() -> validator.validateAccessToken(atLimit));
+        assertThrows(BadJWTException.class, () -> validator.validateAccessToken(aboveLimit));
+        assertDoesNotThrow(() -> validator.validate(idToken, "browser-sign-in"));
+    }
+
+    @Test
+    void honorsSmallerConfiguredIssueTimeToleranceForDirectTokens() throws Exception {
+        Properties policy = grantPolicy();
+        policy.setProperty("clock-skew-seconds", "10");
+        long now = System.currentTimeMillis() / 1000 * 1000;
+        OidcTokenValidator validator = new OidcTokenValidator(OidcConfig.from(policy), new DiscoveryClient(), () -> now);
+        String atLimit = sign(grant().issueTime(new Date(now + 10_000)).build(), signingKey, "at+jwt");
+        String over = sign(grant().issueTime(new Date(now + 11_000)).build(), signingKey, "at+jwt");
+        assertDoesNotThrow(() -> validator.validateAccessToken(atLimit));
+        assertThrows(BadJWTException.class, () -> validator.validateAccessToken(over));
+    }
+
+    @Test
+    void restartRefusesPreviouslySpentGrantWhenClockToleranceDecreases() throws Exception {
+        long now = System.currentTimeMillis() / 1000 * 1000;
+        User user = new User();
+        user.setId(7);
+        user.setUsername("jdoe");
+        UserController users = mock(UserController.class);
+        when(users.getUser(null, "jdoe")).thenReturn(user);
+        when(users.getUserPreference(7, UserProvisioner.BINDING)).thenReturn(issuer + "#subject-1");
+
+        Properties policy = grantPolicy();
+        policy.setProperty("clock-skew-seconds", "120");
+        OidcConfig previousPolicy = OidcConfig.from(policy);
+        OidcAuthorizationPlugin previous = new OidcAuthorizationPlugin();
+        previous.configure(previousPolicy, new OidcTokenValidator(previousPolicy, new DiscoveryClient(), () -> now), users);
+        previous.startedAt(now - 300_000);
+        String spent = sign(grant().claim("preferred_username", "jdoe").issueTime(new Date(now + 30_000))
+                .expirationTime(new Date(now + 120_000)).build(), signingKey, "at+jwt");
+        assertEquals(Status.SUCCESS, previous.authorizeUser("jdoe", "oidc:jwt:" + spent).getStatus());
+        previous.stop();
+
+        policy.setProperty("clock-skew-seconds", "0");
+        OidcConfig newPolicy = OidcConfig.from(policy);
+        long afterRestart = now + 62_000;
+        OidcTokenValidator newValidator = new OidcTokenValidator(newPolicy, new DiscoveryClient(), () -> afterRestart);
+        OidcAuthorizationPlugin restarted = new OidcAuthorizationPlugin();
+        restarted.configure(newPolicy, newValidator, users);
+        restarted.startedAt(now + 1_000);
+        assertDoesNotThrow(() -> newValidator.validateAccessToken(spent));
+        assertEquals(Status.FAIL, restarted.authorizeUser("jdoe", "oidc:jwt:" + spent).getStatus());
+
+        String fresh = sign(grant().jwtID("fresh").claim("preferred_username", "jdoe").issueTime(new Date(afterRestart))
+                .expirationTime(new Date(afterRestart + 60_000)).build(), signingKey, "at+jwt");
+        assertEquals(Status.SUCCESS, restarted.authorizeUser("jdoe", "oidc:jwt:" + fresh).getStatus());
+    }
+
+    @Test
     void aGrantStillNeedsTheProvidersSignatureAndIssuer() {
-        assertThrows(Exception.class, () -> grantValidator().validateAccessToken(sign(grant().build(), rogueKey)));
+        assertThrows(Exception.class, () -> grantValidator().validateAccessToken(sign(grant().build(), rogueKey, "at+jwt")));
         assertThrows(Exception.class, () -> grantValidator()
-                .validateAccessToken(sign(grant().issuer("https://evil.example").build(), signingKey)));
+                .validateAccessToken(sign(grant().issuer("https://evil.example").build(), signingKey, "at+jwt")));
     }
 
     /**
@@ -339,6 +433,22 @@ class OidcTokenValidatorTest {
     void aShortLivedTokenIsAcceptedUntilItsExpiryPlusSkew() {
         assertEquals(NOW + 180_000L,
                 OidcTokenValidator.acceptedUntilMillis(issuedAt(NOW, NOW + 120_000), ageAndSkew("300", "60")));
+    }
+
+    @Test
+    void wideningThePolicyCannotOutliveTheRetainedReplayRecord() {
+        JWTClaimsSet token = issuedAt(NOW, NOW + 120_000);
+        long retention = OidcTokenValidator.replayRetentionUntilMillis(token);
+        assertEquals(NOW + 180_000, retention);
+        assertEquals(NOW + 10_000, OidcTokenValidator.acceptedUntilMillis(token, ageAndSkew("10", "0")));
+        assertEquals(retention, OidcTokenValidator.acceptedUntilMillis(token, ageAndSkew("300", "600")));
+    }
+
+    @Test
+    void unrepresentableDeadlinesFailClosed() {
+        assertThrows(ArithmeticException.class, () -> OidcTokenValidator.replayRetentionUntilMillis(issuedAt(NOW, Long.MAX_VALUE)));
+        assertThrows(ArithmeticException.class, () -> OidcTokenValidator.acceptedUntilMillis(
+                issuedAt(NOW, NOW + 120_000), ageAndSkew("300", Long.toString(Long.MAX_VALUE))));
     }
 
     @Test
@@ -460,9 +570,9 @@ class OidcTokenValidatorTest {
 
             OidcTokenValidator validator = validator();
             ReplayCache cache = new ReplayCache();
-            long now = System.currentTimeMillis();
+            long deadline = System.currentTimeMillis() + 300_000;
             validator.validate(original);
-            assertTrue(cache.claim(original, now + 300_000, now), "the first use must be accepted");
+            assertTrue(cache.claim(original, deadline), "the first use must be accepted");
 
             Map<String, String> respellings = respellings(original);
             assertDoesNotThrow(() -> validator.validate(respellings.get("s replaced by n - s")),
@@ -470,7 +580,7 @@ class OidcTokenValidatorTest {
             for (Map.Entry<String, String> respelled : respellings.entrySet()) {
                 String token = respelled.getValue();
                 assertNotEquals(original, token, respelled.getKey());
-                assertFalse(signsIn(validator, cache, token, now),
+                assertFalse(signsIn(validator, cache, token, deadline),
                         respelled.getKey() + ": a spent token must not sign in again");
             }
         } finally {
@@ -511,10 +621,10 @@ class OidcTokenValidatorTest {
     }
 
     /** Validated, then claimed — exactly the plugin's order. A refusal anywhere is not a sign-in. */
-    private static boolean signsIn(OidcTokenValidator validator, ReplayCache cache, String token, long now) {
+    private static boolean signsIn(OidcTokenValidator validator, ReplayCache cache, String token, long deadline) {
         try {
             validator.validate(token);
-            return cache.claim(token, now + 300_000, now);
+            return cache.claim(token, deadline);
         } catch (Exception refused) {
             return false;
         }

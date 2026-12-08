@@ -1,4 +1,6 @@
 import { platform } from '@oie/web-shell';
+import { policyBoolean } from './policy-boolean.js';
+import { numberInputValue } from './policy-number.js';
 const React=platform.React,api=platform.api;const {toast,taskButton}=platform.ui;const EXT='/extensions/oidcauth';
 // The wire format for map-shaped policy is comma-joined key=value; editing that
 // by hand is error-prone, so render rows and serialize on the way out.
@@ -14,10 +16,6 @@ let nextRowId=0;
 // shows up here immediately rather than rendering blank.
 const CHOICE_LABELS={'jit.enabled':{true:'Yes',false:'No'},'jwt.enabled':{true:'Yes',false:'No'},'roles.infer':{false:'No — mapped claims only',true:'Yes — claim values matching a role name'},'roles.sync':{always:'Every login','jit-only':'JIT only',never:'Never'}};
 const choiceLabel=(key,value)=>(CHOICE_LABELS[key]&&CHOICE_LABELS[key][value])||value;
-// The engine parses booleans strictly, so mirror it rather than treating every
-// unrecognized value as false — a policy the engine rejects should not render
-// as a confidently unticked box.
-const truthy=(value)=>['true','yes','on','1'].includes(String(value==null?'':value).trim().toLowerCase());
 const parsePairs=(value)=>String(value||'').split(',').map(s=>s.trim()).filter(Boolean).map(item=>{const i=item.indexOf('=');return {id:++nextRowId,...(i>0?{k:item.slice(0,i).trim(),v:item.slice(i+1).trim()}:{k:item.trim(),v:''})};});
 // `isBlank` lets an editor treat a value it seeded itself — the `issuer#` prefix
 // of a linked account — as empty, so a fresh row reads as untouched.
@@ -173,7 +171,8 @@ function OidcPanel({setTasks,setSave,markDirty,markClean}){const [form,setForm]=
  const schema=Array.isArray(form._schema)?form._schema:[];
  // The single answer to "can this be edited?": not while the policy is off, and
  // never for a key the operator pinned outside the database.
- const locked=(key)=>(key!=='enabled'&&!truthy(form.enabled))||pinned.includes(key);
+ const enabled=policyBoolean(form.enabled)==='true';
+ const locked=(key)=>(key!=='enabled'&&!enabled)||pinned.includes(key);
  const pinnedNote=(key)=>pinned.includes(key)?<span className="text-text-faint" style={{fontWeight:'normal'}}> — pinned</span>:null;
  return <div className="p-4" style={{maxWidth:820}}>
  {String(form._killSwitch)==='true'?<div className="mb-4 p-2" style={{border:'1px solid var(--err)',borderRadius:6,color:'var(--err)'}}>
@@ -194,14 +193,19 @@ function OidcPanel({setTasks,setSave,markDirty,markClean}){const [form,setForm]=
      toast, and watch the re-read silently revert it — the exact failure the
      pinned banner claims to prevent. */}
  {schema.filter(f=>f.key==='enabled').map(f=><div className="mb-4" key={f.key}>
-  <label className="check"><input type="checkbox" checked={truthy(form.enabled)} disabled={locked(f.key)}
+  <label className="check"><input type="checkbox" checked={enabled} disabled={locked(f.key)}
    onChange={e=>patch('enabled',String(e.target.checked))}/>{f.label}{pinnedNote(f.key)}</label>
  </div>)}
  {(()=>{
   const suggest=SUGGESTIONS(form);
-  const renderField=(f)=><div className="field" key={f.key}><label>{f.label}{pinnedNote(f.key)}</label>
+  const renderField=(f)=>{
+   const value=f.kind==='boolean'?policyBoolean(form[f.key]):form[f.key]||'';
+   const numeric=f.kind==='number';
+   const numberValue=numeric?numberInputValue(value):null;
+   return <div className="field" key={f.key}><label>{f.label}{pinnedNote(f.key)}</label>
    {f.kind==='boolean'||f.kind==='enum'
-    ? <select value={form[f.key]||''} disabled={locked(f.key)} onChange={e=>patch(f.key,e.target.value)}>
+    ? <select value={value} disabled={locked(f.key)} onChange={e=>patch(f.key,e.target.value)}>
+       {f.kind==='boolean'&&value===''?<option value="" disabled>Invalid value: {String(form[f.key]??'')}</option>:null}
        {(f.kind==='boolean'?['true','false']:f.choices||[]).map(c=><option key={c} value={c}>{choiceLabel(f.key,c)}</option>)}
       </select>
     : f.key==='roles.default'&&roleNames
@@ -211,10 +215,12 @@ function OidcPanel({setTasks,setSave,markDirty,markClean}){const [form,setForm]=
       // carrying the mask leaves it as it is. Typing replaces it.
       ? <input type="password" autoComplete="new-password" value={form[f.key]||''} placeholder="not set"
          disabled={locked(f.key)} onChange={e=>patch(f.key,e.target.value)}/>
-      : <input type={f.kind==='number'?'number':f.kind==='url'?'url':'text'} value={form[f.key]||''} list={suggest[f.key]?`oidc-suggest-${f.key}`:undefined}
+      : <input type={numeric&&numberValue!==null?'number':f.kind==='url'?'url':'text'} value={numberValue??value} list={suggest[f.key]?`oidc-suggest-${f.key}`:undefined}
        disabled={locked(f.key)} onChange={e=>patch(f.key,e.target.value)}/>}
+   {numeric&&numberValue===null&&/[\x00-\x20]/.test(value)
+    ? <div className="text-text-faint">Exact value <code>{JSON.stringify(value)}</code></div>:null}
    {suggest[f.key]?<datalist id={`oidc-suggest-${f.key}`}>{suggest[f.key].map(s=><option key={s} value={s}/>)}</datalist>:null}
-  </div>;
+   </div>;};
   // Only the issuer the ENGINE reports (its own discovery result, after a
   // sign-in has fetched it). A linked account must match the token's iss
   // exactly, and deriving it from the discovery URL is wrong for some

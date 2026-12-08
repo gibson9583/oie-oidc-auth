@@ -1,5 +1,35 @@
 // web/plugin.jsx
 import { platform } from "@oie/web-shell";
+
+// web/policy-boolean.js
+function policyBoolean(value) {
+  switch (String(value ?? "").trim().toLowerCase()) {
+    case "true":
+    case "yes":
+    case "on":
+    case "1":
+      return "true";
+    case "false":
+    case "no":
+    case "off":
+    case "0":
+      return "false";
+    default:
+      return "";
+  }
+}
+
+// web/policy-number.js
+function numberInputValue(raw) {
+  if (raw === "") return "";
+  const match = /^[\x00-\x20]*([+-]?)([0-9]+)[\x00-\x20]*$/.exec(raw);
+  if (!match) return null;
+  const digits = match[2].replace(/^0+(?=[0-9])/, "");
+  if (digits.length > 19) return null;
+  return match[1] === "-" ? "-" + digits : digits;
+}
+
+// web/plugin.jsx
 var React = platform.React;
 var api = platform.api;
 var { toast, taskButton } = platform.ui;
@@ -7,7 +37,6 @@ var EXT = "/extensions/oidcauth";
 var nextRowId = 0;
 var CHOICE_LABELS = { "jit.enabled": { true: "Yes", false: "No" }, "jwt.enabled": { true: "Yes", false: "No" }, "roles.infer": { false: "No \u2014 mapped claims only", true: "Yes \u2014 claim values matching a role name" }, "roles.sync": { always: "Every login", "jit-only": "JIT only", never: "Never" } };
 var choiceLabel = (key, value) => CHOICE_LABELS[key] && CHOICE_LABELS[key][value] || value;
-var truthy = (value) => ["true", "yes", "on", "1"].includes(String(value == null ? "" : value).trim().toLowerCase());
 var parsePairs = (value) => String(value || "").split(",").map((s) => s.trim()).filter(Boolean).map((item) => {
   const i = item.indexOf("=");
   return { id: ++nextRowId, ...i > 0 ? { k: item.slice(0, i).trim(), v: item.slice(i + 1).trim() } : { k: item.trim(), v: "" } };
@@ -173,38 +202,44 @@ function OidcPanel({ setTasks, setSave, markDirty, markClean }) {
   if (!form) return /* @__PURE__ */ React.createElement("div", { className: "p-4 text-text-faint" }, "Loading\u2026");
   const pinned = Array.isArray(form._pinned) ? form._pinned : [];
   const schema = Array.isArray(form._schema) ? form._schema : [];
-  const locked = (key) => key !== "enabled" && !truthy(form.enabled) || pinned.includes(key);
+  const enabled = policyBoolean(form.enabled) === "true";
+  const locked = (key) => key !== "enabled" && !enabled || pinned.includes(key);
   const pinnedNote = (key) => pinned.includes(key) ? /* @__PURE__ */ React.createElement("span", { className: "text-text-faint", style: { fontWeight: "normal" } }, " \u2014 pinned") : null;
   return /* @__PURE__ */ React.createElement("div", { className: "p-4", style: { maxWidth: 820 } }, String(form._killSwitch) === "true" ? /* @__PURE__ */ React.createElement("div", { className: "mb-4 p-2", style: { border: "1px solid var(--err)", borderRadius: 6, color: "var(--err)" } }, /* @__PURE__ */ React.createElement("strong", null, "SSO is switched off by the emergency kill switch."), " The engine is refusing every OIDC sign-in and no longer advertises SSO to the login screen, whatever this form says. Clear ", /* @__PURE__ */ React.createElement("code", null, "OIE_OIDC_DISABLED"), " (or the ", /* @__PURE__ */ React.createElement("code", null, "org.openintegrationengine.oidc.disabled"), " system property) and restart to re-enable.") : null, form._error ? /* @__PURE__ */ React.createElement("div", { className: "mb-4 p-2", style: { border: "1px solid var(--err)", borderRadius: 6, color: "var(--err)" } }, /* @__PURE__ */ React.createElement("strong", null, "This policy is not in force."), " The engine rejected it at load: ", form._error, " Until it parses, the login screen offers no SSO button and sign-in attempts are told SSO is disabled.") : null, pinned.length ? /* @__PURE__ */ React.createElement("div", { className: "mb-4 p-2", style: { border: "1px solid var(--line)", borderRadius: 6 } }, "Pinned by the operator environment \u2014 an ", /* @__PURE__ */ React.createElement("code", null, "OIE_OIDC_*"), " variable or system property overrides these, so they are shown read-only and saving leaves the stored policy untouched: ", /* @__PURE__ */ React.createElement("strong", null, pinned.join(", "))) : null, /* @__PURE__ */ React.createElement("div", { className: "mb-4 text-text-faint", style: { fontSize: 12 } }, "Redirect URI to register with your provider: ", /* @__PURE__ */ React.createElement("code", null, form._redirectUri || "<web-administrator-origin>/oidc/callback")), schema.filter((f) => f.key === "enabled").map((f) => /* @__PURE__ */ React.createElement("div", { className: "mb-4", key: f.key }, /* @__PURE__ */ React.createElement("label", { className: "check" }, /* @__PURE__ */ React.createElement(
     "input",
     {
       type: "checkbox",
-      checked: truthy(form.enabled),
+      checked: enabled,
       disabled: locked(f.key),
       onChange: (e) => patch("enabled", String(e.target.checked))
     }
   ), f.label, pinnedNote(f.key)))), (() => {
     const suggest = SUGGESTIONS(form);
-    const renderField = (f) => /* @__PURE__ */ React.createElement("div", { className: "field", key: f.key }, /* @__PURE__ */ React.createElement("label", null, f.label, pinnedNote(f.key)), f.kind === "boolean" || f.kind === "enum" ? /* @__PURE__ */ React.createElement("select", { value: form[f.key] || "", disabled: locked(f.key), onChange: (e) => patch(f.key, e.target.value) }, (f.kind === "boolean" ? ["true", "false"] : f.choices || []).map((c) => /* @__PURE__ */ React.createElement("option", { key: c, value: c }, choiceLabel(f.key, c)))) : f.key === "roles.default" && roleNames ? /* @__PURE__ */ React.createElement(ChoiceSelect, { value: form[f.key] || "", options: roleNames, placeholder: "\u2014 no default role \u2014", unknownLabel: "(not an existing role)", disabled: locked(f.key), onChange: (v) => patch(f.key, v) }) : f.kind === "secret" ? /* @__PURE__ */ React.createElement(
-      "input",
-      {
-        type: "password",
-        autoComplete: "new-password",
-        value: form[f.key] || "",
-        placeholder: "not set",
-        disabled: locked(f.key),
-        onChange: (e) => patch(f.key, e.target.value)
-      }
-    ) : /* @__PURE__ */ React.createElement(
-      "input",
-      {
-        type: f.kind === "number" ? "number" : f.kind === "url" ? "url" : "text",
-        value: form[f.key] || "",
-        list: suggest[f.key] ? `oidc-suggest-${f.key}` : void 0,
-        disabled: locked(f.key),
-        onChange: (e) => patch(f.key, e.target.value)
-      }
-    ), suggest[f.key] ? /* @__PURE__ */ React.createElement("datalist", { id: `oidc-suggest-${f.key}` }, suggest[f.key].map((s) => /* @__PURE__ */ React.createElement("option", { key: s, value: s }))) : null);
+    const renderField = (f) => {
+      const value = f.kind === "boolean" ? policyBoolean(form[f.key]) : form[f.key] || "";
+      const numeric = f.kind === "number";
+      const numberValue = numeric ? numberInputValue(value) : null;
+      return /* @__PURE__ */ React.createElement("div", { className: "field", key: f.key }, /* @__PURE__ */ React.createElement("label", null, f.label, pinnedNote(f.key)), f.kind === "boolean" || f.kind === "enum" ? /* @__PURE__ */ React.createElement("select", { value, disabled: locked(f.key), onChange: (e) => patch(f.key, e.target.value) }, f.kind === "boolean" && value === "" ? /* @__PURE__ */ React.createElement("option", { value: "", disabled: true }, "Invalid value: ", String(form[f.key] ?? "")) : null, (f.kind === "boolean" ? ["true", "false"] : f.choices || []).map((c) => /* @__PURE__ */ React.createElement("option", { key: c, value: c }, choiceLabel(f.key, c)))) : f.key === "roles.default" && roleNames ? /* @__PURE__ */ React.createElement(ChoiceSelect, { value: form[f.key] || "", options: roleNames, placeholder: "\u2014 no default role \u2014", unknownLabel: "(not an existing role)", disabled: locked(f.key), onChange: (v) => patch(f.key, v) }) : f.kind === "secret" ? /* @__PURE__ */ React.createElement(
+        "input",
+        {
+          type: "password",
+          autoComplete: "new-password",
+          value: form[f.key] || "",
+          placeholder: "not set",
+          disabled: locked(f.key),
+          onChange: (e) => patch(f.key, e.target.value)
+        }
+      ) : /* @__PURE__ */ React.createElement(
+        "input",
+        {
+          type: numeric && numberValue !== null ? "number" : f.kind === "url" ? "url" : "text",
+          value: numberValue ?? value,
+          list: suggest[f.key] ? `oidc-suggest-${f.key}` : void 0,
+          disabled: locked(f.key),
+          onChange: (e) => patch(f.key, e.target.value)
+        }
+      ), numeric && numberValue === null && /[\x00-\x20]/.test(value) ? /* @__PURE__ */ React.createElement("div", { className: "text-text-faint" }, "Exact value ", /* @__PURE__ */ React.createElement("code", null, JSON.stringify(value))) : null, suggest[f.key] ? /* @__PURE__ */ React.createElement("datalist", { id: `oidc-suggest-${f.key}` }, suggest[f.key].map((s) => /* @__PURE__ */ React.createElement("option", { key: s, value: s }))) : null);
+    };
     const issuerKnown = String(form._issuer || "").trim();
     const subjectCheck = (v) => /#\s*$/.test(String(v || "")) ? `Paste the subject after "#" \u2014 the identifier your provider shows for this user (in Keycloak, the user's ID).` : null;
     return /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 gap-4" }, schema.filter((f) => f.key !== "enabled" && f.kind !== "pairs").map(renderField)), /* @__PURE__ */ React.createElement("div", { className: "mt-4", style: { maxWidth: 560 } }, schema.filter((f) => f.kind === "pairs").map((f) => /* @__PURE__ */ React.createElement(

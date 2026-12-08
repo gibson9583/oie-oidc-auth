@@ -15,6 +15,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.util.Properties;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class OidcConfigTest {
 
@@ -99,6 +101,35 @@ class OidcConfigTest {
 
         // Off, nothing is required.
         assertDoesNotThrow(() -> OidcConfig.from(enabled()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void parsesPaddedJwtLifetimeOverride(boolean directLogin) {
+        Properties stored = enabled();
+        stored.setProperty("jwt.enabled", Boolean.toString(directLogin));
+        stored.setProperty("jwt.audience", "https://engine.example");
+        String key = "jwt.max-lifetime-seconds";
+        String pin = OidcConfigLoader.systemPropertyName(key);
+        String previous = System.setProperty(pin, "  75\n");
+        try {
+            OidcConfig config = OidcConfig.from(OidcConfigLoader.withOverrides(stored));
+            assertTrue(config.enabled());
+            assertEquals(directLogin, config.jwtEnabled());
+            assertEquals(75, config.jwtMaxLifetimeSeconds());
+
+            System.setProperty(pin, " 7 5 ");
+            IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                    () -> OidcConfig.from(OidcConfigLoader.withOverrides(stored)));
+            assertTrue(failure.getMessage().contains(key));
+            assertTrue(failure.getMessage().contains(" 7 5 "));
+        } finally {
+            if (previous == null) {
+                System.clearProperty(pin);
+            } else {
+                System.setProperty(pin, previous);
+            }
+        }
     }
 
     @Test

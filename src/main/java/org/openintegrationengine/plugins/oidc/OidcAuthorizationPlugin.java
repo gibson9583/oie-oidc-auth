@@ -7,9 +7,12 @@
 package org.openintegrationengine.plugins.oidc;
 
 import java.io.IOException;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Properties;
 import java.util.function.Supplier;
 
+import org.apache.ibatis.session.SqlSession;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -22,8 +25,9 @@ import com.mirth.connect.model.User;
 import com.mirth.connect.plugins.AuthorizationPlugin;
 import com.mirth.connect.plugins.ServicePlugin;
 import com.mirth.connect.server.controllers.ConfigurationController;
-import com.mirth.connect.server.controllers.ControllerFactory;
 import com.mirth.connect.server.controllers.UserController;
+import com.mirth.connect.server.util.SqlConfig;
+import com.mirth.connect.server.util.StatementLock;
 import com.nimbusds.jwt.JWTClaimsSet;
 
 /**
@@ -46,6 +50,7 @@ import com.nimbusds.jwt.JWTClaimsSet;
  * engine alone and never the client id, it must carry a {@code jti}, which is
  * spent once, it may live at most {@code jwt.max-lifetime-seconds}, and its
  * {@code client_id} must be listed when {@code jwt.allowed-clients} is set.
+ * Only explicitly typed bearer access tokens can use this password interface.
  * It then follows the same account path. Anything else presented as an
  * {@code oidc:} password, including a raw ID token and a {@code jwt:}
  * credential while the flag is off, is refused unread.
@@ -85,18 +90,26 @@ public final class OidcAuthorizationPlugin implements AuthorizationPlugin, Servi
         void save(Properties policy) throws Exception;
     }
 
+    /** The engine's lock against a Configuration table compress running during a write. */
+    private static final String CONFIGURATION_LOCK = "Configuration.vacuumConfigurationTable";
+
     /** The live instance, so the admin servlet can apply a saved policy. */
     static volatile OidcAuthorizationPlugin instance;
 
     private final Supplier<SecretCipher> cipherSupplier;
     private final PolicySlot slot;
     private volatile SecretCipher cipher;
-    private volatile Properties properties = new Properties();
-    private volatile OidcConfig config;
-    private volatile OidcTokenValidator validator;
-    /** Why the last apply() rejected the policy, or null if it took. */
-    private volatile String lastError;
-    private final ReplayCache replays = new ReplayCache();
+    /** One publication for settings, token validation, identity mapping and provisioning. */
+    record Policy(Properties stored, OidcConfig config, OidcTokenValidator validator, String error) {
+        static final Policy EMPTY = new Policy(new Properties(), null, null, null);
+
+        String cachedIssuer() {
+            return validator == null ? null : validator.cachedIssuer();
+        }
+    }
+
+    private volatile Policy policy = Policy.EMPTY;
+    private final ReplayCache replays;
     private long startedAt = System.currentTimeMillis();
     /** Validated tokens waiting to be redeemed through the engine's own login. */
     private final LoginTicketStore tickets = new LoginTicketStore();
@@ -108,12 +121,51 @@ public final class OidcAuthorizationPlugin implements AuthorizationPlugin, Servi
     public OidcAuthorizationPlugin() {
         // Both resolved on use, not here: the engine constructs plugins before
         // its controllers are necessarily ready.
-        this(() -> SecretCipher.Engine.of(ConfigurationController.getInstance()),
-                policy -> ControllerFactory.getFactory().createExtensionController().setPluginProperties(PLUGIN_POINT, policy));
+        this(() -> SecretCipher.Engine.of(ConfigurationController.getInstance()), OidcAuthorizationPlugin::saveToEngine);
+    }
+
+    /**
+     * Writes the policy on the engine's write database in one transaction.
+     * The engine's setPluginProperties commits each key on its own and logs a
+     * failed write without throwing, so a failed save could keep some new keys.
+     */
+    private static void saveToEngine(Properties policy) {
+        StatementLock lock = StatementLock.getInstance(CONFIGURATION_LOCK);
+        lock.readLock();
+        try {
+            SqlSession session = SqlConfig.getInstance().getSqlSessionManager().openSession(false);
+            try {
+                replaceGroup(session, policy);
+            } finally {
+                session.close();
+            }
+        } finally {
+            lock.readUnlock();
+        }
+    }
+
+    /** Replaces the plugin's property group and commits. A failure leaves the session uncommitted. */
+    static void replaceGroup(SqlSession session, Properties policy) {
+        Map<String, Object> group = new HashMap<>();
+        group.put("category", PLUGIN_POINT);
+        session.delete("Configuration.deleteProperty", group);
+        for (String name : policy.stringPropertyNames()) {
+            Map<String, Object> row = new HashMap<>();
+            row.put("category", PLUGIN_POINT);
+            row.put("name", name);
+            row.put("value", policy.getProperty(name));
+            session.insert("Configuration.insertProperty", row);
+        }
+        session.commit();
     }
 
     /** Test seam: a cipher and a slot that need no engine. */
     OidcAuthorizationPlugin(Supplier<SecretCipher> cipher, PolicySlot slot) {
+        this(cipher, slot, new ReplayCache());
+    }
+
+    OidcAuthorizationPlugin(Supplier<SecretCipher> cipher, PolicySlot slot, ReplayCache replays) {
+        this.replays = replays;
         this.cipherSupplier = cipher;
         this.slot = slot;
     }
@@ -152,16 +204,13 @@ public final class OidcAuthorizationPlugin implements AuthorizationPlugin, Servi
         tickets.clear();
     }
 
-    /** The live validator, for the sign-in flow; null while disabled or invalid. */
-    static OidcTokenValidator currentValidator() {
+    static Policy currentPolicy() {
         OidcAuthorizationPlugin current = instance;
-        return current != null ? current.validator : null;
+        return current == null ? Policy.EMPTY : current.policy;
     }
 
-    /** The live ticket store, for the sign-in flow's callback; null before init. */
-    static LoginTicketStore currentTickets() {
-        OidcAuthorizationPlugin current = instance;
-        return current != null ? current.tickets : null;
+    Policy policy() {
+        return policy;
     }
 
     @Override
@@ -185,118 +234,70 @@ public final class OidcAuthorizationPlugin implements AuthorizationPlugin, Servi
      * Persists the policy and applies it in one step. Secrets are sealed with
      * the engine's key first, so what reaches the slot — and every raw view of
      * it — is ciphertext; the sealed properties themselves become the active
-     * configuration, and the slot is never read back.
+     * configuration only after the write commits.
      */
-    void persistAndApply(Properties policy) throws IOException {
+    synchronized void persistAndApply(Properties changes) throws IOException {
         Properties sealed;
         try {
-            sealed = cipher().sealAll(policy);
+            sealed = cipher().sealAll(changes);
         } catch (Exception e) {
             throw new IOException("Could not encrypt the client secret with the engine's key: " + e.getMessage(), e);
         }
+        // Prepare exactly the effective policy we will publish. Pins can satisfy
+        // a required setting, and a sealed secret may fail to decrypt.
+        Policy candidate = prepare(sealed);
         try {
             slot.save(sealed);
         } catch (Exception e) {
             throw new IOException("Could not save the OIDC policy to the engine database: " + e.getMessage(), e);
         }
-        apply(sealed);
+        publish(candidate);
     }
 
-    /** The admin servlet's save, routed to the live instance. */
-    static void saveAndApplyToInstance(Properties policy) throws IOException {
-        OidcAuthorizationPlugin current = instance;
-        if (current == null) {
-            throw new IOException("The OIDC extension has not been initialized by the engine");
-        }
-        current.persistAndApply(policy);
+    /** Capture the latest stored values and merge the PUT while holding the writer lock. */
+    synchronized void saveConfiguration(String body) throws Exception {
+        persistAndApply(OidcAdminServlet.merge(policy.stored(), body));
     }
 
-    /**
-     * The single configuration entry point, engine-pushed (init/update) or
-     * servlet-pushed (save). The given properties — secrets opened, then
-     * operator env/system pins overlaid — ARE the policy. A secret that is not
-     * sealed by this engine, or does not open, fails closed here: the policy is
-     * rejected and the tab says why.
-     */
-    private void apply(Properties stored) {
-        instance = this;
+    private Policy prepare(Properties stored) {
+        Properties effective = OidcConfigLoader.withOverrides(stored);
+        OidcConfig config = OidcConfig.from(cipher().openAll(effective, OidcConfigLoader.pinned()));
+        OidcTokenValidator validator = config.enabled() ? new OidcTokenValidator(config, new DiscoveryClient()) : null;
+        return new Policy(stored, config, validator, null);
+    }
+
+    /** Engine-pushed settings already exist in the store. Invalid settings fail closed. */
+    private synchronized void apply(Properties stored) {
         Properties snapshot = new Properties();
         if (stored != null) {
             snapshot.putAll(stored);
         }
-        properties = snapshot;
+        Policy next;
         try {
-            // Pins first, then open only what is not pinned. A pin is the
-            // operator's way to rescue a stored secret that no longer opens —
-            // written in the clear by an older build, or sealed under another
-            // engine's key — and it arrives in the clear itself.
-            Properties effective = OidcConfigLoader.withOverrides(snapshot);
-            config = OidcConfig.from(cipher().openAll(effective, OidcConfigLoader.pinned()));
-            validator = config.enabled() ? new OidcTokenValidator(config, new DiscoveryClient()) : null;
-            // One line that answers "why is there no SSO button?" without a
-            // debugger, written at startup and on every save. The two healthy
-            // states are DEBUG: at the engine's default level the log stays
-            // quiet unless something needs an operator — the emergency switch,
-            // a rejected policy, JIT without a permission model.
-            if (killSwitchActive()) {
-                log.warn("OIDC authentication is SWITCHED OFF by OIE_OIDC_DISABLED (or the "
-                        + "org.openintegrationengine.oidc.disabled system property). The stored policy is ignored and "
-                        + "the web administrator is told SSO is unavailable.");
-            } else if (!config.enabled()) {
-                log.debug("OIDC authentication is disabled (policy key 'enabled' is false). The web administrator will "
-                        + "not offer an SSO button.");
-            } else {
-                log.debug("OIDC authentication is ACTIVE for {} (client {}). JIT provisioning {}; role sync {}.",
-                        config.discoveryUrl(), config.clientId(),
-                        config.jitEnabled() ? "ON" : "off", config.rolesSync());
-                if (config.jitEnabled() && !RbacRoleAssigner.isInstalled()) {
-                    log.warn("OIDC JIT provisioning is ON and the role-based-access-control extension is NOT "
-                            + "installed. The engine has no permission model without it, so every user this "
-                            + "provisions will hold full administrative access on first sign-in.");
-                }
-            }
+            next = prepare(snapshot);
         } catch (Exception e) {
-            config = null;
-            validator = null;
-            // Kept so the settings tab can SAY this, rather than showing the
-            // stored properties as though they were in force. A policy that
-            // fails to parse otherwise presents as healthy — "Enable OIDC login"
-            // ticked — while the engine serves configured:false and every SSO
-            // attempt is told the feature is switched off.
-            lastError = e.getMessage() != null ? e.getMessage() : e.toString();
-            log.warn("OIDC authentication is not configured: {}", e.getMessage());
-            return;
+            next = new Policy(snapshot, null, null, e.getMessage() != null ? e.getMessage() : e.toString());
         }
-        lastError = null;
+        publish(next);
+        instance = this;
     }
 
-    /** The active stored policy (pre-override, secrets sealed), for the admin servlet's GET. */
-    static Properties currentProperties() {
-        OidcAuthorizationPlugin current = instance;
-        return current != null ? current.properties : new Properties();
-    }
-
-    /** The active parsed config (or null when disabled/invalid), for /public. */
-    static OidcConfig currentConfig() {
-        OidcAuthorizationPlugin current = instance;
-        return current != null ? current.config : null;
-    }
-
-    /**
-     * The issuer the live validator has actually seen, or null before the first
-     * sign-in. For the settings tab's linked accounts, which must carry the
-     * token's exact {@code iss}. Read-only: nothing here fetches.
-     */
-    static String currentIssuer() {
-        OidcAuthorizationPlugin current = instance;
-        OidcTokenValidator live = current != null ? current.validator : null;
-        return live != null ? live.cachedIssuer() : null;
-    }
-
-    /** Why the stored policy is not in force, or null. For the settings tab. */
-    static String currentError() {
-        OidcAuthorizationPlugin current = instance;
-        return current != null ? current.lastError : null;
+    private void publish(Policy next) {
+        policy = next;
+        OidcConfig config = next.config();
+        if (next.error() != null) {
+            log.warn("OIDC authentication is not configured: {}", next.error());
+        } else if (killSwitchActive()) {
+            log.warn("OIDC authentication is switched off by the operator override");
+        } else if (!config.enabled()) {
+            log.debug("OIDC authentication is disabled");
+        } else {
+            log.debug("OIDC authentication is active for {} (client {}). JIT provisioning {}; role sync {}.",
+                    config.discoveryUrl(), config.clientId(), config.jitEnabled(), config.rolesSync());
+            if (config.jitEnabled() && !RbacRoleAssigner.isInstalled()) {
+                log.warn("OIDC JIT provisioning is on without RBAC. Every user this plugin provisions will have administrative access.");
+            }
+        }
     }
 
     /**
@@ -311,8 +312,7 @@ public final class OidcAuthorizationPlugin implements AuthorizationPlugin, Servi
 
     /** Test seam: inject a policy without touching the slot. */
     void configure(OidcConfig config, OidcTokenValidator validator) {
-        this.config = config;
-        this.validator = validator;
+        policy = new Policy(policy.stored(), config, validator, null);
     }
 
     /** Test seam: a policy plus a user directory, so no engine is needed. */
@@ -331,9 +331,9 @@ public final class OidcAuthorizationPlugin implements AuthorizationPlugin, Servi
         this.startedAt = millis;
     }
 
-    /** Whether a token's {@code iat} falls before this instance's replay memory, skew included. */
-    private boolean issuedBeforeStart(JWTClaimsSet claims, OidcConfig config) {
-        return claims.getIssueTime().getTime() < startedAt + config.clockSkewSeconds() * 1000L;
+    private boolean couldHaveBeenSpentBeforeStartup(JWTClaimsSet claims) {
+        long cutoff = Math.addExact(startedAt, OidcTokenValidator.MAX_DIRECT_ISSUE_TIME_LEAD.toMillis());
+        return claims.getIssueTime().getTime() <= cutoff;
     }
 
     private boolean disabled() {
@@ -342,19 +342,18 @@ public final class OidcAuthorizationPlugin implements AuthorizationPlugin, Servi
 
     @Override
     public LoginStatus authorizeUser(String username, String password) throws ControllerException {
+        Policy snapshot = policy;
+        OidcConfig config = snapshot.config();
         if (password == null || !password.startsWith(CREDENTIAL_PREFIX)) {
             // Not ours — local auth decides, with its own lockout — unless the
             // account belongs to the provider.
-            return ssoManaged(username) ? fail(SSO_MANAGED_MESSAGE) : null;
+            return ssoManaged(username, config) ? fail(SSO_MANAGED_MESSAGE) : null;
         }
-        if (disabled() || config == null) {
+        if (disabled() || config == null || !config.enabled()) {
             return fail("SSO is disabled on this engine.");
         }
         try {
             String credential = password.substring(CREDENTIAL_PREFIX.length());
-            if (!config.enabled()) {
-                return fail("SSO is disabled on this engine.");
-            }
             String token;
             boolean direct = credential.startsWith(JWT_PREFIX);
             if (direct) {
@@ -387,23 +386,21 @@ public final class OidcAuthorizationPlugin implements AuthorizationPlugin, Servi
                 // a guess to exercise. The jwt: prefix is the explicit presentation.
                 return fail("SSO sign-in was rejected.");
             }
+            OidcTokenValidator validator = snapshot.validator();
             JWTClaimsSet claims = direct ? validator.validateAccessToken(token) : validator.validate(token);
-            // The replay memory is in memory and starts empty with this
-            // instance, so a token issued before then may have been spent on
-            // an earlier run. The skew covers a provider clock running behind.
-            // Tickets are exempt: the callback fetched their token with a
-            // single-use code, and tickets do not survive a restart.
-            if (direct && issuedBeforeStart(claims, config)) {
-                log.debug("OIDC login rejected: the jwt: token was issued before this engine's replay memory began");
+            // A previous instance could accept a fast provider's iat up to and including
+            // this limit, even if this instance has a smaller configured tolerance.
+            if (direct && couldHaveBeenSpentBeforeStartup(claims)) {
+                log.debug("OIDC login rejected: the jwt: token could have been used before this instance started");
                 return fail("SSO sign-in was rejected.");
             }
             // Recorded only after validation, so garbage cannot fill the cache.
             // An access token by its jti; an ID token by its signed content.
-            long now = System.currentTimeMillis();
-            long keepUntil = OidcTokenValidator.acceptedUntilMillis(claims, config);
+            long acceptedUntil = OidcTokenValidator.acceptedUntilMillis(claims, config);
             boolean firstUse = direct
-                    ? replays.claimId(claims.getIssuer(), claims.getJWTID(), keepUntil, now)
-                    : replays.claim(token, keepUntil, now);
+                    ? replays.claimId(claims.getIssuer(), claims.getJWTID(), acceptedUntil,
+                            OidcTokenValidator.replayRetentionUntilMillis(claims))
+                    : replays.claim(token, acceptedUntil);
             if (!firstUse) {
                 return fail("SSO assertion was already used.");
             }
@@ -449,8 +446,7 @@ public final class OidcAuthorizationPlugin implements AuthorizationPlugin, Servi
      * database hiccup inside an authorization plugin must not lock the
      * administrator out of the engine.
      */
-    private boolean ssoManaged(String username) {
-        OidcConfig active = config;
+    private boolean ssoManaged(String username, OidcConfig active) {
         if (username == null || disabled() || active == null || !active.enabled()
                 || active.linkedAccounts().containsKey(username)) {
             return false;

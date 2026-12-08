@@ -1,6 +1,6 @@
 # OIE OIDC Authentication
 
-Release 1.1.0 supports OIE **4.6.0 and 4.7.0** and requires OIE web administrator **1.4.0 or newer** for browser SSO. Runtime validation on the final 4.7.0 release is pending; see the [release notes](docs/oie-4.6-4.7-release.md).
+Release 1.1.0 supports OIE **4.6.0 and 4.7.0** and requires OIE web administrator **1.4.0 or newer** for browser SSO. See the [release notes](docs/oie-4.6-4.7-release.md) for upgrade order and validation status.
 
 This extension adds OpenID Connect single sign-on to the OIE web administrator. It runs on the engine. It sends the browser to the identity provider and exchanges the authorization code. It validates the ID token and signs the user in as a named engine user. It can create engine users on first sign-in, and it can assign RBAC roles from provider claims.
 
@@ -22,7 +22,7 @@ To build: Java 17, Maven, and an OIE 4.6.0 installation.
 OIE_HOME=/path/to/oie mvn clean package
 ```
 
-The build writes `target/oidcauth-1.0.2.zip`. Each release on GitHub also carries this file.
+The build writes `target/oidcauth-1.1.0.zip`. Each release on GitHub also carries this file.
 
 ## Install
 
@@ -85,7 +85,7 @@ Each policy key can be pinned outside the database:
 - Environment variable: `OIE_OIDC_<KEY>`. Write the key in upper case and replace each dot and hyphen with an underscore. `roles.default` becomes `OIE_OIDC_ROLES_DEFAULT`.
 - System property: `org.openintegrationengine.oidc.<key>`, with the key unchanged. Example: `-Dorg.openintegrationengine.oidc.roles.default=User`.
 
-An environment variable wins over a system property. Both win over the stored policy. The tab shows a pinned key read-only and does not include it in a save. Automated installations can set the whole policy this way.
+An environment variable wins over a system property. Both win over the stored policy. The tab shows pinned keys as read-only. Saving validates the settings with all pins applied and writes only the underlying policy. A failed validation leaves the active policy in use. Automated installations can set the whole policy this way.
 
 ### Kill switch
 
@@ -118,22 +118,22 @@ Rules that apply to this flow:
 - The token algorithm must be in `allowed-algorithms`. The engine never accepts `HS*` or `none`.
 - `iss` must equal the discovery document's issuer. An ID token's `aud` must contain the client ID; a token with several audiences must carry `azp`, and an `azp` that is present must equal the client ID. A JWT access token has its own audience rule (*JWT access tokens*).
 - An ID token's header `typ` must be `JWT` or absent. A header `typ` of `at+jwt` or `application/at+jwt` marks an RFC 9068 access token: it is refused on the ticket path and accepted on the `oidc:jwt:` path only.
-- `exp`, `nbf`, and `iat` are checked against the engine clock with `clock-skew-seconds` of tolerance. `iat` must be at most `max-token-age-seconds` old.
-- The engine remembers each accepted token for as long as it would still accept it, an ID token by its signed content and a JWT access token by its issuer and `jti`, until the earlier of `exp` and `iat` plus `max-token-age-seconds`, plus `clock-skew-seconds`, and refuses it a second time. A token that reaches this memory after that instant is refused outright. This memory lives in the engine process. It starts empty when the engine starts, and engine nodes do not share it.
-- Because that memory starts empty, an `oidc:jwt:` token is refused if its `iat` is earlier than the engine's start time plus `clock-skew-seconds`. After a restart, a client must fetch a new token, and a token issued in the first `clock-skew-seconds` after startup is refused too. Browser sign-ins through a ticket are not affected.
+- The engine checks `exp`, `nbf`, and `iat` against its clock using `clock-skew-seconds`, and limits token age using `max-token-age-seconds`. A direct JWT's `iat` can lead the engine clock by at most 60 seconds, even when the configured tolerance is higher.
+- Each login uses one policy for token validation, username mapping, provisioning and role assignment. The engine checks the token deadline again when it records first use. It remembers a ticket’s ID token by its signed content through the acceptance window. For a direct access token, it remembers the issuer and `jti` through `exp` plus the verifier’s 60-second maximum expiration tolerance. Widening the live policy cannot restore a spent direct token. Each engine process has its own replay memory.
+- After startup, a direct JWT must have an `iat` strictly later than the plugin's start time plus 60 seconds. The fixed cutoff covers every issue time the previous instance could have accepted, even if the operator reduces clock tolerance during restart. With synchronized clocks, clients should obtain a fresh token after the first minute. Browser tickets work immediately. This restart guarantee assumes the engine clock does not move backward between instances.
 
 ### JWT access tokens
 
 `password=oidc:jwt:<jwt>` carries a JWT access token (RFC 9068), not an ID token. The client obtains it from the provider's token endpoint for this engine as the resource (RFC 8707 `resource`, or the provider's equivalent audience setting) right before use, and the engine validates it as the resource server (RFC 9068 §4). The engine does not implement a grant of its own: how the client obtains the token is between the client and the provider. On top of the signature, algorithm, issuer, header `typ`, and lifetime checks above:
 
-- `aud` must contain `jwt.audience`, an identifier for this engine alone such as its URL. It may not be the client ID, so an ID token from an ordinary sign-in is never accepted as a password, and a token issued for one engine is refused by another.
+- `aud` must contain `jwt.audience`, an identifier for this engine such as its URL. Configure a value distinct from the browser client ID.
 - `jti` is required. A token is spent once, by its issuer and `jti`, so a re-signed or re-spelled copy is refused too.
 - `exp` minus `iat` may be at most `jwt.max-lifetime-seconds`.
-- When `jwt.allowed-clients` is set, `client_id` must be one of the listed values. A token without `client_id` is then refused. Leave it empty to accept a token from any client the provider issued one to.
+- Every access token must identify its client with a nonblank string `client_id`. When `jwt.allowed-clients` is set, that identifier must appear in the list.
 - `sub`, the username claim, and the profile and role claims are read as for an ID token, so the same person gets the same engine account by either route only when the issuer uses the same `sub` in both. The provider must put the username, profile, and role claims in the access token. See *Accounts*.
-- The header `typ` should be `at+jwt`. `JWT` and no `typ` are also accepted on this path for providers that do not type their access tokens.
+- The JOSE header must explicitly identify an access token with `typ=at+jwt` or `typ=application/at+jwt`. The password interface accepts bearer tokens only. It refuses tokens with a `cnf` claim because it cannot verify the sender’s proof of possession.
 
-A minimal token:
+Example access-token claims for a provider issuing bearer tokens with the required JOSE header:
 
 ```json
 { "iss": "<issuer>", "aud": "<jwt.audience>", "sub": "<the user's subject>", "client_id": "<the client>",
@@ -211,13 +211,13 @@ Every key lives in the engine database and is edited under **Settings → OIDC A
 | `jwt.enabled` | `false` | Accept a JWT access token as `password=oidc:jwt:<jwt>`. See *JWT access tokens*. The browser ticket flow does not use this key. |
 | `jwt.audience` | *(empty)* | The `aud` a JWT access token must carry: an identifier for this engine alone, such as its URL. Required when `jwt.enabled` is true, and must differ from `client-id`. |
 | `jwt.max-lifetime-seconds` | `120` | The longest `exp` minus `iat` a JWT access token may have. |
-| `jwt.allowed-clients` | *(empty)* | Client IDs whose access tokens are accepted, separated by commas. Checked against `client_id`. Empty accepts any client. |
+| `jwt.allowed-clients` | *(empty)* | Client IDs whose access tokens are accepted, separated by commas. Every token must identify its client in `client_id`. An empty list accepts any identified client. |
 | `scopes` | `openid profile email` | Scopes requested from the provider, separated by spaces or commas. `openid` is always included. |
 | `username-claim` | `preferred_username` | The claim that becomes the engine username. |
 | `username-prefix` | *(empty)* | Text put in front of the normalized username. Must match `a-z 0-9 . _ @ + : -`. |
 | `allowed-algorithms` | `RS256,RS384,RS512,ES256,ES384,ES512` | Accepted signature algorithms. `HS*` is never accepted. |
-| `clock-skew-seconds` | `60` | Tolerance for `exp`, `nbf`, and `iat` against the engine clock. |
-| `max-token-age-seconds` | `300` | Oldest accepted `iat`. With the skew, the time an accepted token is remembered. |
+| `clock-skew-seconds` | `60` | Clock tolerance for `exp`, `nbf` and `iat`. The verifier caps expiration and not-before tolerance at 60 seconds. Direct JWTs also have a 60-second cap on future issue times. |
+| `max-token-age-seconds` | `300` | Maximum token age measured from `iat`, with the configured clock tolerance. |
 | `jwks-cache-ttl-seconds` | `300` | How long the discovery document and the key set are reused. |
 | `jit.enabled` | `false` | Create an engine user on first sign-in. Read *Just-in-time users* first. |
 | `jit.email-claim` | `email` | Claim copied to the user's email. |
@@ -236,5 +236,5 @@ Every key lives in the engine database and is edited under **Settings → OIDC A
 - Confidential clients only. The engine holds the client secret. Public clients with PKCE only are not supported.
 - One identity provider per engine. The engine loads one authorization plugin.
 - One role per user. `roles.map` gives the first match, not a union.
-- Replay memory is per engine process. Several engines behind one load balancer do not share it, so with `jwt.enabled` a token spent on one engine can be spent again on another engine that shares its `jwt.audience`. Give each engine its own audience. See *Token validation*.
+- Each engine process keeps its own replay memory. A direct token can be spent once on each engine named in its `aud`, including engines behind a load balancer. To limit redemption to one engine, give each engine a distinct audience and configure the provider to name exactly one engine in each token.
 - Removal of a user at the provider blocks the next sign-in. It does not disable or delete the engine account. Delete the engine user as well.
