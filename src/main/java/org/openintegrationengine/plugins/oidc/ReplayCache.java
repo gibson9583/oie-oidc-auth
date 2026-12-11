@@ -9,12 +9,15 @@ package org.openintegrationengine.plugins.oidc;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.HashMap;
 import java.util.HexFormat;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
+import java.util.Map;
+import java.util.function.LongSupplier;
+import java.util.regex.Pattern;
 
 /**
- * Refuses an ID token that has already been spent.
+ * Refuses a token that has already been spent: an ID token by its signed
+ * content, a JWT access token by its {@code jti}.
  *
  * <p>A valid ID token stays cryptographically valid until it expires, so
  * anything that captures one — a proxy log, a shared browser, an
@@ -40,8 +43,22 @@ final class ReplayCache {
      */
     static final int LIMIT = 10000;
 
-    /** token hash → the instant its record may be forgotten. */
-    private final ConcurrentMap<String, Long> seen = new ConcurrentHashMap<>();
+    /** Two non-empty base64url segments, nothing else. */
+    private static final Pattern CANONICAL_SIGNED_CONTENT =
+            Pattern.compile("[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+");
+
+    /** hash of a token's signed content, or of an access token's issuer and jti → when its record may be forgotten. */
+    private final Map<String, Long> seen = new HashMap<>();
+    private final LongSupplier clock;
+    private long lastChecked = Long.MIN_VALUE;
+
+    ReplayCache() {
+        this(System::currentTimeMillis);
+    }
+
+    ReplayCache(LongSupplier clock) {
+        this.clock = clock;
+    }
 
     /**
      * Records this token as spent.
@@ -52,12 +69,34 @@ final class ReplayCache {
      * genuinely useful to whoever is signing in; a full cache is not their
      * problem to solve, so that one throws and reaches the generic refusal.</p>
      *
-     * @param ttlMillis how long the record must outlive this call — the token's
-     *                  own remaining validity, so a record is never dropped
-     *                  while the token it describes could still be presented
+     * @param acceptedUntil last instant the presented ticket's token is accepted
      * @return true if this is the token's first use
      */
-    boolean claim(String token, long ttlMillis, long now) {
+    boolean claim(String token, long acceptedUntil) {
+        return record(hash("content:" + signedContent(token)), acceptedUntil, acceptedUntil);
+    }
+
+    /**
+     * Records a JWT access token as spent by its issuer and {@code jti}
+     * (RFC 9068 §4: the jti is what a resource server replays against). The
+     * jti is the token's identity, so a re-signed or re-spelled copy is the
+     * same token.
+     * @param acceptedUntil last instant this presentation's policy accepts the token
+     * @param retainUntil last instant any supported policy could still accept the token
+     */
+    boolean claimId(String issuer, String jti, long acceptedUntil, long retainUntil) {
+        return record(hash("jti:" + issuer + "#" + jti), acceptedUntil, retainUntil);
+    }
+
+    private synchronized boolean record(String key, long acceptedUntil, long retainUntil) {
+        // Expiry, cleanup and insertion share this clock reading and lock. Once
+        // a record could have been swept, a wall clock correction must not
+        // make its deadline valid again.
+        long now = Math.max(lastChecked, clock.getAsLong());
+        lastChecked = now;
+        if (acceptedUntil < now || retainUntil < now) {
+            throw new SecurityException("token is past its acceptance window");
+        }
         // Sweep first: expired records are not evidence, and clearing them is
         // what keeps the capacity check below measuring live pressure rather
         // than accumulated history.
@@ -65,11 +104,35 @@ final class ReplayCache {
         if (seen.size() > LIMIT) {
             throw new SecurityException("replay cache capacity reached");
         }
-        return seen.putIfAbsent(hash(token), now + ttlMillis) == null;
+        return seen.putIfAbsent(key, retainUntil) == null;
     }
 
-    void clear() {
-        seen.clear();
+    /**
+     * What a token IS, for the purpose of remembering it: the
+     * {@code header.payload} its signature covers.
+     *
+     * <p>Not the whole string. The signature segment is not covered by the
+     * signature, and it can be re-spelled while still verifying — ECDSA accepts
+     * {@code n−s} as readily as {@code s}, and the base64url decoder ignores
+     * unused trailing bits, padding and stray characters. Keyed on the whole
+     * string, every spelling was a fresh token and a spent one signed in again.</p>
+     *
+     * <p>The signed part must be canonical base64url — no whitespace, no
+     * padding, nothing outside the alphabet — or the token is refused. The
+     * parser is lenient there too: it trims, so {@code " " + token} verifies,
+     * and keying on the raw prefix would hand that spelling a record of its
+     * own. Refusing anything non-canonical, rather than mirroring what the
+     * parser happens to forgive today, means a key is always exactly the bytes
+     * the signature was checked over. No token from a real provider is
+     * refused by this.</p>
+     */
+    static String signedContent(String token) {
+        int last = token.lastIndexOf('.');
+        String signed = last < 0 ? "" : token.substring(0, last);
+        if (!CANONICAL_SIGNED_CONTENT.matcher(signed).matches()) {
+            throw new SecurityException("not a compact JWS");
+        }
+        return signed;
     }
 
     /**

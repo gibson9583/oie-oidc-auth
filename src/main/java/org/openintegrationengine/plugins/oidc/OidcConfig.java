@@ -22,6 +22,7 @@ import java.util.Set;
  */
 public record OidcConfig(boolean enabled, String discoveryUrl, String clientId, String clientSecret,
         String webAdministratorUrl, java.util.List<String> scopes, String providerLabel, boolean autoRedirect,
+        boolean jwtEnabled, String jwtAudience, long jwtMaxLifetimeSeconds, Set<String> jwtAllowedClients,
         String usernameClaim,
         Set<String> allowedAlgorithms, long clockSkewSeconds, long maxTokenAgeSeconds, long jwksCacheTtlSeconds,
         boolean jitEnabled, String emailClaim, String nameClaim, String organizationClaim, String usernamePrefix,
@@ -78,6 +79,24 @@ public record OidcConfig(boolean enabled, String discoveryUrl, String clientId, 
         long clockSkew = number(p, "clock-skew-seconds");
         long maxTokenAge = number(p, "max-token-age-seconds");
         long jwksTtl = number(p, "jwks-cache-ttl-seconds");
+        long jwtMaxLifetime = number(p, "jwt.max-lifetime-seconds");
+        boolean jwtEnabled = bool(p, "jwt.enabled");
+        String jwtAudience = value(p, "jwt.audience").trim();
+        Set<String> jwtAllowedClients = csv(value(p, "jwt.allowed-clients"));
+        // Direct access tokens have a dedicated resource audience, separate from
+        // the OIDC client receiving browser ID tokens.
+        if (enabled && jwtEnabled) {
+            if (jwtAudience.isEmpty()) {
+                throw new IllegalArgumentException("jwt.audience is required when jwt.enabled is true. Set it to an "
+                        + "identifier for this engine alone, e.g. its URL, and have the issuer put it in aud.");
+            }
+            if (jwtAudience.equals(clientId)) {
+                throw new IllegalArgumentException("jwt.audience must differ from client-id. Use a dedicated engine resource audience.");
+            }
+            if (jwtMaxLifetime <= 0) {
+                throw new IllegalArgumentException("jwt.max-lifetime-seconds must be positive");
+            }
+        }
         String rolesSync = value(p, "roles.sync");
         String defaultRole = value(p, "roles.default").trim();
         // With RBAC installed, a returning user whose claims resolve to no role
@@ -107,6 +126,15 @@ public record OidcConfig(boolean enabled, String discoveryUrl, String clientId, 
                 scopes,
                 value(p, "provider-label").trim().isEmpty() ? "SSO" : value(p, "provider-label").trim(),
                 bool(p, "auto-redirect"),
+                // FALSE when absent, same rule as jit.enabled: a stored policy
+                // from before this key existed must not start accepting raw
+                // tokens. Direct presentation has no nonce.
+                jwtEnabled,
+                jwtAudience,
+                jwtMaxLifetime,
+                // Empty means any client the provider issued the token to. Set,
+                // only a token whose client_id is listed signs in.
+                jwtAllowedClients,
                 value(p, "username-claim"),
                 csv(value(p, "allowed-algorithms")),
                 clockSkew,
@@ -168,7 +196,12 @@ public record OidcConfig(boolean enabled, String discoveryUrl, String clientId, 
     }
 
     private static long number(Properties p, String key) {
-        return Long.parseLong(value(p, key));
+        String raw = value(p, key);
+        try {
+            return Long.parseLong(raw.trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(key + " must be a whole number, but was \"" + raw + "\"", e);
+        }
     }
 
     /**
@@ -185,14 +218,7 @@ public record OidcConfig(boolean enabled, String discoveryUrl, String clientId, 
             }
             switch (key.kind()) {
                 case BOOLEAN -> PolicySchema.parseBoolean(key.name(), raw);
-                case NUMBER -> {
-                    try {
-                        Long.parseLong(raw.trim());
-                    } catch (NumberFormatException e) {
-                        throw new IllegalArgumentException(
-                                key.name() + " must be a whole number, but was \"" + raw + "\"");
-                    }
-                }
+                case NUMBER -> number(p, key.name());
                 case ENUM -> {
                     if (!key.choices().contains(raw.trim())) {
                         throw new IllegalArgumentException(key.name() + " must be one of "

@@ -6,7 +6,6 @@
 
 package org.openintegrationengine.plugins.oidc;
 
-import java.io.IOException;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -16,11 +15,11 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 /**
- * The policy's key catalog, defaults, operator overrides, and the save
- * entry point. The policy is stored in the extension's own configuration
- * group ({@link PolicyStore}), read once at startup by the plugin and applied
- * in memory; a save writes the store and applies in the same step, so the
- * store is never read on a request thread.
+ * Reads policy keys, defaults and operator overrides. The engine supplies
+ * the stored properties at startup. Settings saves merge over those values
+ * and the plugin publishes the validated policy after persistence.
+ * Authentication reads the active policy directly from the plugin's
+ * in-memory snapshot.
  *
  * <p>Operator overrides: an {@code org.openintegrationengine.oidc.*} system
  * property or {@code OIE_OIDC_*} environment variable (env wins) overlays any
@@ -132,14 +131,5 @@ public final class OidcConfigLoader {
             }
         }
         return p;
-    }
-
-    /**
-     * Persists the policy and applies it to the live plugin in one step —
-     * the saved properties themselves become the active configuration; the
-     * store is never read back.
-     */
-    static void saveAndApply(Properties properties) throws IOException {
-        OidcAuthorizationPlugin.saveAndApplyToInstance(properties);
     }
 }

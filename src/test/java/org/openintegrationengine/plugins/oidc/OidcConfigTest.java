@@ -7,6 +7,7 @@
 package org.openintegrationengine.plugins.oidc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -14,6 +15,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.util.Properties;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class OidcConfigTest {
 
@@ -46,6 +49,89 @@ class OidcConfigTest {
      * hand-written properties — silently provisioned users while the settings
      * tab, which also defaults to "No", showed the feature disabled.
      */
+    @Test
+    void directJwtPresentationIsOffWhenTheKeyIsAbsent() {
+        assertFalse(OidcConfig.from(enabled()).jwtEnabled());
+
+        Properties on = enabled();
+        on.setProperty("jwt.enabled", "true");
+        on.setProperty("jwt.audience", "https://engine.example");
+        OidcConfig config = OidcConfig.from(on);
+        assertTrue(config.jwtEnabled());
+        assertEquals("https://engine.example", config.jwtAudience());
+        assertEquals(120, config.jwtMaxLifetimeSeconds());
+        assertTrue(config.jwtAllowedClients().isEmpty(), "unset means any client the provider issued to");
+    }
+
+    /** A comma-separated list, trimmed, blanks dropped; the validator checks client_id against it. */
+    @Test
+    void directJwtAllowedClientsIsAnOptionalList() {
+        Properties on = enabled();
+        on.setProperty("jwt.enabled", "true");
+        on.setProperty("jwt.audience", "https://engine.example");
+        on.setProperty("jwt.allowed-clients", " launcher, portal-core ,, ");
+        OidcConfig config = OidcConfig.from(on);
+        assertEquals(2, config.jwtAllowedClients().size());
+        assertTrue(config.jwtAllowedClients().contains("launcher"));
+        assertTrue(config.jwtAllowedClients().contains("portal-core"));
+    }
+
+    /**
+     * jwt: needs an audience of its own. Without one, or with the client id,
+     * every ID token issued to the client would be accepted as a password.
+     */
+    @Test
+    void directJwtPresentationNeedsAnAudienceOtherThanTheClientId() {
+        Properties missing = enabled();
+        missing.setProperty("jwt.enabled", "true");
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> OidcConfig.from(missing))
+                .getMessage().contains("jwt.audience is required"));
+
+        Properties clientId = enabled();
+        clientId.setProperty("jwt.enabled", "true");
+        clientId.setProperty("jwt.audience", clientId.getProperty("client-id"));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> OidcConfig.from(clientId))
+                .getMessage().contains("must differ from client-id"));
+
+        Properties zero = enabled();
+        zero.setProperty("jwt.enabled", "true");
+        zero.setProperty("jwt.audience", "https://engine.example");
+        zero.setProperty("jwt.max-lifetime-seconds", "0");
+        assertThrows(IllegalArgumentException.class, () -> OidcConfig.from(zero));
+
+        // Off, nothing is required.
+        assertDoesNotThrow(() -> OidcConfig.from(enabled()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void parsesPaddedJwtLifetimeOverride(boolean directLogin) {
+        Properties stored = enabled();
+        stored.setProperty("jwt.enabled", Boolean.toString(directLogin));
+        stored.setProperty("jwt.audience", "https://engine.example");
+        String key = "jwt.max-lifetime-seconds";
+        String pin = OidcConfigLoader.systemPropertyName(key);
+        String previous = System.setProperty(pin, "  75\n");
+        try {
+            OidcConfig config = OidcConfig.from(OidcConfigLoader.withOverrides(stored));
+            assertTrue(config.enabled());
+            assertEquals(directLogin, config.jwtEnabled());
+            assertEquals(75, config.jwtMaxLifetimeSeconds());
+
+            System.setProperty(pin, " 7 5 ");
+            IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                    () -> OidcConfig.from(OidcConfigLoader.withOverrides(stored)));
+            assertTrue(failure.getMessage().contains(key));
+            assertTrue(failure.getMessage().contains(" 7 5 "));
+        } finally {
+            if (previous == null) {
+                System.clearProperty(pin);
+            } else {
+                System.setProperty(pin, previous);
+            }
+        }
+    }
+
     @Test
     void jitProvisioningIsOffWhenTheKeyIsAbsent() {
         assertFalse(OidcConfig.from(enabled()).jitEnabled());

@@ -9,19 +9,28 @@ package org.openintegrationengine.plugins.oidc;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.net.http.HttpClient;
 import java.util.Date;
+import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.atomic.AtomicLong;
+
+import org.apache.ibatis.session.SqlSession;
+import org.mockito.InOrder;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -35,13 +44,19 @@ import com.nimbusds.jwt.JWTClaimsSet;
 /**
  * The façade contract: null ONLY for unprefixed passwords of accounts the
  * provider does not own (local fall-through keeps engine lockout and
- * break-glass), FAIL — never null — for anything {@code oidc:}-prefixed, only
- * a ticket is a credential, and the kill switch wins over any configuration.
+ * break-glass), FAIL — never null — for anything {@code oidc:}-prefixed. A
+ * ticket and an {@code oidc:jwt:} token are the credentials, and the kill
+ * switch wins over any configuration.
  */
 class OidcAuthorizationPluginTest {
 
     private static final String KILL_SWITCH = "org.openintegrationengine.oidc.disabled";
     private static final String SUBJECT = "https://issuer.example#subject-1";
+    /**
+     * A start time well before any test token, for tests about something other
+     * than the startup cutoff.
+     */
+    private static final long LONG_AGO = 0L;
 
     @AfterEach
     void clearKillSwitch() {
@@ -129,9 +144,14 @@ class OidcAuthorizationPluginTest {
     /** The engine's slot, as a plugin sees it: whatever was last saved. */
     private static final class Slot implements OidcAuthorizationPlugin.PolicySlot {
         Properties saved;
+        /** Thrown by save, as a write transaction that did not commit. */
+        Exception failure;
 
         @Override
-        public void save(Properties policy) {
+        public void save(Properties policy) throws Exception {
+            if (failure != null) {
+                throw failure;
+            }
             saved = new Properties();
             saved.putAll(policy);
         }
@@ -157,13 +177,13 @@ class OidcAuthorizationPluginTest {
         OidcAuthorizationPlugin plugin = new OidcAuthorizationPlugin(() -> cipher, slot);
         plugin.init(OidcConfigLoader.defaults());
 
-        OidcConfigLoader.saveAndApply(policy());   // the tab sends the secret in the clear
+        plugin.persistAndApply(policy());   // the tab sends the secret in the clear
 
         String stored = slot.saved.getProperty("client-secret");
         assertEquals(true, SecretCipher.sealed(stored), stored);
         assertEquals(false, stored.contains("test-client-secret"), "the slot never holds the plain secret");
-        assertEquals("test-client-secret", OidcAuthorizationPlugin.currentConfig().clientSecret(), "the flow gets the plain one");
-        assertEquals(stored, OidcAuthorizationPlugin.currentProperties().getProperty("client-secret"), "the GET sees the sealed one, and masks it");
+        assertEquals("test-client-secret", OidcAuthorizationPlugin.currentPolicy().config().clientSecret(), "the flow gets the plain one");
+        assertEquals(stored, OidcAuthorizationPlugin.currentPolicy().stored().getProperty("client-secret"), "the GET sees the sealed one, and masks it");
         assertEquals("client", slot.saved.getProperty("client-id"), "everything else is stored as is");
     }
 
@@ -173,12 +193,12 @@ class OidcAuthorizationPluginTest {
         OidcAuthorizationPlugin plugin = new OidcAuthorizationPlugin(() -> cipher, new Slot());
 
         plugin.init(sealedPolicy(cipher));
-        assertEquals("test-client-secret", OidcAuthorizationPlugin.currentConfig().clientSecret());
+        assertEquals("test-client-secret", OidcAuthorizationPlugin.currentPolicy().config().clientSecret());
 
         Properties rewritten = sealedPolicy(cipher);
         rewritten.setProperty("provider-label", "Renamed");
         plugin.update(rewritten);   // a configuration restore, or the generic properties endpoint
-        assertEquals("Renamed", OidcAuthorizationPlugin.currentConfig().providerLabel());
+        assertEquals("Renamed", OidcAuthorizationPlugin.currentPolicy().config().providerLabel());
     }
 
     @Test
@@ -189,9 +209,9 @@ class OidcAuthorizationPluginTest {
 
         plugin.init(policy());   // client-secret in the clear
 
-        assertNull(OidcAuthorizationPlugin.currentConfig());
-        assertEquals(true, String.valueOf(OidcAuthorizationPlugin.currentError()).contains("stored unencrypted"),
-                OidcAuthorizationPlugin.currentError());
+        assertNull(OidcAuthorizationPlugin.currentPolicy().config());
+        assertEquals(true, String.valueOf(OidcAuthorizationPlugin.currentPolicy().error()).contains("stored unencrypted"),
+                OidcAuthorizationPlugin.currentPolicy().error());
     }
 
     @Test
@@ -203,9 +223,9 @@ class OidcAuthorizationPluginTest {
 
         plugin.init(sealed);
 
-        assertNull(OidcAuthorizationPlugin.currentConfig());
-        assertEquals(true, String.valueOf(OidcAuthorizationPlugin.currentError()).contains("could not be decrypted"),
-                OidcAuthorizationPlugin.currentError());
+        assertNull(OidcAuthorizationPlugin.currentPolicy().config());
+        assertEquals(true, String.valueOf(OidcAuthorizationPlugin.currentPolicy().error()).contains("could not be decrypted"),
+                OidcAuthorizationPlugin.currentPolicy().error());
     }
 
     @Test
@@ -215,7 +235,7 @@ class OidcAuthorizationPluginTest {
         System.setProperty("org.openintegrationengine.oidc.client-secret", "pinned-secret");
         try {
             plugin.init(sealedPolicy(cipher));
-            assertEquals("pinned-secret", OidcAuthorizationPlugin.currentConfig().clientSecret());
+            assertEquals("pinned-secret", OidcAuthorizationPlugin.currentPolicy().config().clientSecret());
         } finally {
             System.clearProperty("org.openintegrationengine.oidc.client-secret");
         }
@@ -233,14 +253,14 @@ class OidcAuthorizationPluginTest {
         try {
             OidcAuthorizationPlugin plugin = new OidcAuthorizationPlugin(() -> cipher, new Slot());
             plugin.init(policy());   // stored in the clear
-            assertEquals("pinned-secret", OidcAuthorizationPlugin.currentConfig().clientSecret());
-            assertNull(OidcAuthorizationPlugin.currentError());
+            assertEquals("pinned-secret", OidcAuthorizationPlugin.currentPolicy().config().clientSecret());
+            assertNull(OidcAuthorizationPlugin.currentPolicy().error());
 
             Properties foreign = sealedPolicy(cipher);
             cipher.broken = true;    // sealed under another engine's key
             plugin.init(foreign);
-            assertEquals("pinned-secret", OidcAuthorizationPlugin.currentConfig().clientSecret());
-            assertNull(OidcAuthorizationPlugin.currentError());
+            assertEquals("pinned-secret", OidcAuthorizationPlugin.currentPolicy().config().clientSecret());
+            assertNull(OidcAuthorizationPlugin.currentPolicy().error());
         } finally {
             System.clearProperty("org.openintegrationengine.oidc.client-secret");
         }
@@ -263,22 +283,121 @@ class OidcAuthorizationPluginTest {
         Properties resave = new Properties();
         resave.putAll(stored);
         resave.setProperty("provider-label", "Renamed");   // the only edit; the secret field showed the mask
-        OidcConfigLoader.saveAndApply(resave);
+        plugin.persistAndApply(resave);
 
         assertEquals(stored.getProperty("client-secret"), slot.saved.getProperty("client-secret"), "sealed once, not twice");
-        assertEquals("test-client-secret", OidcAuthorizationPlugin.currentConfig().clientSecret());
-        assertEquals("Renamed", OidcAuthorizationPlugin.currentConfig().providerLabel());
+        assertEquals("test-client-secret", OidcAuthorizationPlugin.currentPolicy().config().clientSecret());
+        assertEquals("Renamed", OidcAuthorizationPlugin.currentPolicy().config().providerLabel());
     }
 
     @Test
     void anEmptySecretNeedsNoSealAndADisabledPolicyStillLoads() {
         OidcAuthorizationPlugin plugin = new OidcAuthorizationPlugin(() -> new FakeCipher(), new Slot());
         plugin.init(OidcConfigLoader.defaults());   // fresh install: enabled=false, secret ""
-        assertEquals(false, OidcAuthorizationPlugin.currentConfig().enabled());
-        assertNull(OidcAuthorizationPlugin.currentError());
+        assertEquals(false, OidcAuthorizationPlugin.currentPolicy().config().enabled());
+        assertNull(OidcAuthorizationPlugin.currentPolicy().error());
     }
 
-    /* ---- only a ticket is a credential --------------------------------- */
+    @Test
+    void saveValidatesPinnedJwtSettingsBeforeReplacingTheActivePolicy() throws Exception {
+        String pin = OidcConfigLoader.systemPropertyName("jwt.enabled");
+        System.setProperty(pin, "true");
+        try {
+            Slot slot = new Slot();
+            OidcAuthorizationPlugin plugin = new OidcAuthorizationPlugin(FakeCipher::new, slot);
+            Properties stored = policy();
+            stored.setProperty("jwt.audience", "https://engine.test");
+            plugin.persistAndApply(stored);
+            OidcAuthorizationPlugin.Policy active = plugin.policy();
+            Properties original = slot.saved;
+
+            assertThrows(IllegalArgumentException.class, () -> plugin.saveConfiguration("{\"jwt.audience\":\"\"}"));
+            assertSame(original, slot.saved);
+            assertSame(active, plugin.policy());
+        } finally {
+            System.clearProperty(pin);
+        }
+    }
+
+    @Test
+    void saveCanEnableDirectTokensWithAnAudienceSuppliedOnlyByAPin() throws Exception {
+        String pin = OidcConfigLoader.systemPropertyName("jwt.audience");
+        System.setProperty(pin, "https://engine.test");
+        try {
+            Slot slot = new Slot();
+            OidcAuthorizationPlugin plugin = new OidcAuthorizationPlugin(FakeCipher::new, slot);
+            plugin.persistAndApply(policy());
+            plugin.saveConfiguration("{\"jwt.enabled\":true,\"jwt.audience\":\"https://engine.test\"}");
+
+            assertEquals(true, plugin.policy().config().jwtEnabled());
+            assertEquals("https://engine.test", plugin.policy().config().jwtAudience());
+            assertNull(slot.saved.getProperty("jwt.audience"));
+        } finally {
+            System.clearProperty(pin);
+        }
+    }
+
+    @Test
+    void failedDecryptionOrStoragePreservesTheLastGoodPolicy() throws Exception {
+        FakeCipher cipher = new FakeCipher();
+        Slot slot = new Slot();
+        OidcAuthorizationPlugin plugin = new OidcAuthorizationPlugin(() -> cipher, slot);
+        plugin.persistAndApply(policy());
+        OidcAuthorizationPlugin.Policy active = plugin.policy();
+        cipher.broken = true;
+        assertThrows(IllegalArgumentException.class, () -> plugin.saveConfiguration("{\"provider-label\":\"New\"}"));
+        assertSame(active, plugin.policy());
+
+        cipher.broken = false;
+        slot.failure = new IOException("storage unavailable");
+        assertThrows(IOException.class, () -> plugin.saveConfiguration("{\"provider-label\":\"New\"}"));
+        assertSame(active, plugin.policy());
+    }
+
+    /** The whole group is replaced in one transaction and committed once, at the end. */
+    @Test
+    void theEngineWriteReplacesTheGroupInOneCommit() {
+        SqlSession session = mock(SqlSession.class);
+        Properties policy = new Properties();
+        policy.setProperty("jwt.allowed-clients", "launcher");
+        policy.setProperty("provider-label", "SSO");
+
+        OidcAuthorizationPlugin.replaceGroup(session, policy);
+
+        InOrder order = inOrder(session);
+        order.verify(session).delete(eq("Configuration.deleteProperty"),
+                eq(Map.of("category", OidcAuthorizationPlugin.PLUGIN_POINT)));
+        order.verify(session, times(2)).insert(eq("Configuration.insertProperty"), any());
+        order.verify(session).commit();
+        verify(session).insert("Configuration.insertProperty", Map.of("category", OidcAuthorizationPlugin.PLUGIN_POINT,
+                "name", "jwt.allowed-clients", "value", "launcher"));
+        verify(session).insert("Configuration.insertProperty", Map.of("category", OidcAuthorizationPlugin.PLUGIN_POINT,
+                "name", "provider-label", "value", "SSO"));
+    }
+
+    /**
+     * A key the database refuses stops the write before the commit, so none of
+     * the policy's keys are kept, and the save reports the failure.
+     */
+    @Test
+    void aRefusedKeyCommitsNothing() {
+        SqlSession session = mock(SqlSession.class);
+        Properties policy = new Properties();
+        policy.setProperty("jwt.allowed-clients", "launcher");
+        policy.setProperty("provider-label", "not storable");
+        when(session.insert(eq("Configuration.insertProperty"), any())).thenAnswer(call -> {
+            Map<?, ?> row = call.getArgument(1);
+            if ("provider-label".equals(row.get("name"))) {
+                throw new RuntimeException("character has no equivalent in encoding LATIN1");
+            }
+            return 1;
+        });
+
+        assertThrows(RuntimeException.class, () -> OidcAuthorizationPlugin.replaceGroup(session, policy));
+        verify(session, never()).commit();
+    }
+
+    /* ---- ticket and jwt are the credentials ---------------------------- */
 
     /**
      * A plugin whose validator ACCEPTS, so execution reaches the replay cache
@@ -292,11 +411,50 @@ class OidcAuthorizationPluginTest {
         return plugin;
     }
 
+    /** The policy with jwt: on, addressed to this engine. */
+    private static Properties jwtPolicy() {
+        Properties p = policy();
+        p.setProperty("jwt.enabled", "true");
+        p.setProperty("jwt.audience", "https://engine.example");
+        return p;
+    }
+
+    /** A plugin with jwt: on and its replay memory begun long ago. */
+    private static OidcAuthorizationPlugin jwtPlugin(OidcTokenValidator validator, UserController users) {
+        Properties p = jwtPolicy();
+        OidcAuthorizationPlugin plugin = new OidcAuthorizationPlugin();
+        plugin.configure(OidcConfig.from(p), validator, users);
+        plugin.startedAt(LONG_AGO);
+        return plugin;
+    }
+
     private static JWTClaimsSet validClaims() {
-        Date now = new Date();
+        return claimsIssuedAt(new Date());
+    }
+
+    private static JWTClaimsSet claimsIssuedAt(Date issued) {
         return new JWTClaimsSet.Builder().issuer("https://issuer.example").audience("client")
                 .subject("subject-1").claim("preferred_username", "jdoe")
-                .issueTime(now).expirationTime(new Date(now.getTime() + 300_000)).build();
+                .issueTime(issued).expirationTime(new Date(issued.getTime() + 300_000)).build();
+    }
+
+    /**
+     * Grant claims for a test token. The jti is the token's middle segment,
+     * so {@code header.aaa.sigA} and {@code header.aaa.sigB} are one grant
+     * and {@code header.bbb.sig} another.
+     */
+    private static JWTClaimsSet grantFor(String token, Date issued) {
+        String[] parts = token.trim().split("\\.");
+        Date expires = new Date(issued.getTime() + 120_000);
+        return new JWTClaimsSet.Builder().issuer("https://issuer.example").audience("https://engine.example")
+                .subject("subject-1").claim("preferred_username", "jdoe").jwtID(parts.length > 1 ? parts[1] : token)
+                .issueTime(issued).expirationTime(expires).build();
+    }
+
+    /** Both validators accept: an ID token as validClaims(), a grant as grantFor(token). */
+    private static void acceptAll(OidcTokenValidator validator) throws Exception {
+        when(validator.validate(any())).thenReturn(validClaims());
+        when(validator.validateAccessToken(any())).thenAnswer(call -> grantFor(call.getArgument(0), new Date()));
     }
 
     private static String ticketFor(OidcAuthorizationPlugin plugin, String token) {
@@ -317,11 +475,101 @@ class OidcAuthorizationPluginTest {
         when(validator.validate(any())).thenReturn(validClaims());
         OidcAuthorizationPlugin plugin = accepting(validator);
 
-        LoginStatus status = plugin.authorizeUser("oidc", "oidc:eyJhbGciOiJSUzI1NiJ9.e30.sig");
+        LoginStatus status = plugin.authorizeUser("jdoe", "oidc:eyJhbGciOiJSUzI1NiJ9.e30.sig");
         assertNotNull(status);
         assertEquals(Status.FAIL, status.getStatus());
         assertEquals("SSO sign-in was rejected.", status.getMessage());
         verify(validator, never()).validate(any());
+    }
+
+    /**
+     * {@code oidc:jwt:} is off unless the policy turns it on. A presentation
+     * while it is off is refused unread — the validator is not consulted — and
+     * a ticket for the browser flow still proceeds.
+     */
+    @Test
+    void aDirectJwtIsRefusedWhenTheFlagIsOffAndATicketStillProceeds() throws Exception {
+        OidcTokenValidator validator = mock(OidcTokenValidator.class);
+        when(validator.validate(any())).thenReturn(validClaims());
+        OidcAuthorizationPlugin plugin = accepting(validator);
+
+        LoginStatus jwt = plugin.authorizeUser("jdoe", "oidc:jwt:header.aaa.sig");
+        assertEquals(Status.FAIL, jwt.getStatus());
+        assertEquals("SSO sign-in was rejected.", jwt.getMessage());
+        verify(validator, never()).validateAccessToken(any());
+
+        LoginStatus ticket = plugin.authorizeUser("jdoe", ticketFor(plugin, "header.bbb.sig"));
+        assertEquals("SSO sign-in was rejected.", ticket.getMessage(), "past the token checks; refused by provisioning");
+        verify(validator, times(1)).validate("header.bbb.sig");
+    }
+
+    /**
+     * {@code oidc:jwt:} is a JWT grant the configured provider minted for this
+     * engine. The grant validator accepts it, the account path runs, and the
+     * returned username is the session. A second presentation is a replay.
+     * The policy must opt in; the default is off.
+     */
+    @Test
+    void aGrantPresentedAsJwtStartsASessionAndCannotBeReplayed() throws Exception {
+        OidcTokenValidator validator = mock(OidcTokenValidator.class);
+        when(validator.validateAccessToken("header.aaa.sig")).thenReturn(grantFor("header.aaa.sig", new Date()));
+        OidcAuthorizationPlugin plugin = jwtPlugin(validator, directory(true));
+
+        LoginStatus status = plugin.authorizeUser("jdoe", "oidc:jwt:header.aaa.sig");
+        assertEquals(Status.SUCCESS, status.getStatus());
+        assertEquals("jdoe", status.getUpdatedUsername());
+        verify(validator, times(1)).validateAccessToken("header.aaa.sig");
+        verify(validator, never()).validate(any());
+
+        assertEquals("SSO assertion was already used.", plugin.authorizeUser("jdoe", "oidc:jwt:header.aaa.sig").getMessage());
+        verify(validator, times(2)).validateAccessToken("header.aaa.sig");
+    }
+
+    /**
+     * A spent grant is spent by its jti, so no other spelling or signature of
+     * it signs in again: a re-spelled signature segment, padding, whitespace
+     * the parser trims, or the same jti re-signed with another payload.
+     */
+    @Test
+    void aSpentGrantCannotSignInAgainUnderAnySpelling() throws Exception {
+        OidcTokenValidator validator = mock(OidcTokenValidator.class);
+        acceptAll(validator);
+        OidcAuthorizationPlugin plugin = jwtPlugin(validator, directory(true));
+
+        assertEquals(Status.SUCCESS, plugin.authorizeUser("jdoe", "oidc:jwt:header.aaa.sigA").getStatus());
+
+        for (String spelling : new String[] { "header.aaa.sigB", "header.aaa.sigA==", " header.aaa.sigA" }) {
+            assertEquals("SSO assertion was already used.",
+                    plugin.authorizeUser("jdoe", "oidc:jwt:" + spelling).getMessage(), spelling);
+        }
+        when(validator.validateAccessToken("other.payload.sig")).thenReturn(grantFor("header.aaa.sig", new Date()));
+        assertEquals("SSO assertion was already used.",
+                plugin.authorizeUser("jdoe", "oidc:jwt:other.payload.sig").getMessage(),
+                "a different token carrying a spent jti is the spent grant");
+
+        assertEquals(Status.SUCCESS, plugin.authorizeUser("jdoe", "oidc:jwt:header.bbb.sigA").getStatus(),
+                "a different jti is a different grant");
+    }
+
+    /**
+     * An ID token behind a ticket has no jti to rely on, so it is spent by
+     * what was signed: its signature segment re-spelled is still the spent
+     * token. The validator accepts every spelling (ECDSA's {@code n−s}, unused
+     * base64 bits, padding), so the record has to recognise them.
+     */
+    @Test
+    void aSpentTicketTokenWithAReSpelledSignatureCannotSignInAgain() throws Exception {
+        OidcTokenValidator validator = mock(OidcTokenValidator.class);
+        acceptAll(validator);
+        OidcAuthorizationPlugin plugin = jwtPlugin(validator, directory(true));
+
+        assertEquals(Status.SUCCESS, plugin.authorizeUser("jdoe", ticketFor(plugin, "header.aaa.sigA")).getStatus());
+        assertEquals("SSO assertion was already used.",
+                plugin.authorizeUser("jdoe", ticketFor(plugin, "header.aaa.sigB")).getMessage());
+        assertEquals("SSO assertion was already used.",
+                plugin.authorizeUser("jdoe", ticketFor(plugin, "header.aaa.sigA==")).getMessage());
+        assertEquals(Status.SUCCESS, plugin.authorizeUser("jdoe", ticketFor(plugin, "header.bbb.sigA")).getStatus(),
+                "a different payload is a different token");
     }
 
     @Test
@@ -346,36 +594,242 @@ class OidcAuthorizationPluginTest {
         when(validator.validate(any())).thenReturn(validClaims());
         OidcAuthorizationPlugin plugin = accepting(validator);
 
-        String first = ticketFor(plugin, "token-aaa");
-        LoginStatus redeemed = plugin.authorizeUser("oidc", first);
+        String first = ticketFor(plugin, "header.aaa.sig");
+        LoginStatus redeemed = plugin.authorizeUser("jdoe", first);
         assertEquals(Status.FAIL, redeemed.getStatus());
         assertEquals("SSO sign-in was rejected.", redeemed.getMessage(), "past the token checks; refused by provisioning");
-        verify(validator, times(1)).validate("token-aaa");
+        verify(validator, times(1)).validate("header.aaa.sig");
 
-        assertEquals("SSO sign-in expired or was already used. Try again.", plugin.authorizeUser("oidc", first).getMessage());
+        assertEquals("SSO sign-in expired or was already used. Try again.", plugin.authorizeUser("jdoe", first).getMessage());
 
-        LoginStatus replayed = plugin.authorizeUser("oidc", ticketFor(plugin, "token-aaa"));
+        LoginStatus replayed = plugin.authorizeUser("jdoe", ticketFor(plugin, "header.aaa.sig"));
         assertEquals("SSO assertion was already used.", replayed.getMessage(),
                 "a second ticket for the same token must be refused as a replay");
 
         // A DIFFERENT token is unaffected — the cache keys on the token, not the
         // user, so one replay must not lock somebody out.
-        assertEquals("SSO sign-in was rejected.", plugin.authorizeUser("oidc", ticketFor(plugin, "token-bbb")).getMessage());
+        assertEquals("SSO sign-in was rejected.", plugin.authorizeUser("jdoe", ticketFor(plugin, "header.bbb.sig")).getMessage());
     }
 
     /**
-     * The validator accepts a token while {@code iat >= now - (maxAge + skew)},
-     * so a replay record must live that long from its use. Kept for maxAge
-     * alone, the final skew seconds of every token's life were replayable.
+     * A jwt: credential is checked as a grant (this engine's audience, a jti,
+     * a short lifetime) and never as an ID token; a ticket's token the other
+     * way round. A refused grant is not spent and touches no account.
      */
     @Test
-    void aReplayRecordOutlivesTheTokensAcceptanceWindow() {
-        Properties p = policy();
-        p.setProperty("max-token-age-seconds", "300");
-        p.setProperty("clock-skew-seconds", "60");
-        assertEquals(360_000L, OidcAuthorizationPlugin.replayTtlMillis(OidcConfig.from(p)));
+    void aJwtIsCheckedAsAGrantAndATicketAsAnIdToken() throws Exception {
+        OidcTokenValidator validator = mock(OidcTokenValidator.class);
+        when(validator.validate(any())).thenReturn(validClaims());
+        when(validator.validateAccessToken(any())).thenThrow(new SecurityException("audience rejected"));
+        UserController users = directory(true);
+        OidcAuthorizationPlugin plugin = jwtPlugin(validator, users);
+
+        LoginStatus jwt = plugin.authorizeUser("jdoe", "oidc:jwt:header.aaa.sig");
+        assertEquals(Status.FAIL, jwt.getStatus());
+        assertEquals("SSO sign-in was rejected.", jwt.getMessage());
+        verifyNoInteractions(users);
+        verify(validator, never()).validate(any());
+
+        LoginStatus ticket = plugin.authorizeUser("jdoe", ticketFor(plugin, "header.bbb.sig"));
+        assertEquals(Status.SUCCESS, ticket.getStatus());
+        verify(validator, times(1)).validateAccessToken(any());
+        verify(validator, times(1)).validate("header.bbb.sig");
+    }
+
+    /* ---- the submitted username must be the token's user ----------------- */
+
+    /**
+     * The engine's HTTP Basic path runs a request as the username it was SENT,
+     * never the one this plugin returns. So a valid ticket from one's own
+     * sign-in, presented as {@code admin:oidc:ticket:<id>}, acted as admin.
+     * Refused here — before the directory is touched, so nothing is
+     * provisioned and no role moves — and the token stays spent.
+     */
+    @Test
+    void aTicketPresentedUnderAnotherAccountsNameIsRefused() throws Exception {
+        OidcTokenValidator validator = mock(OidcTokenValidator.class);
+        when(validator.validate(any())).thenReturn(validClaims());
+        UserController users = directory(true);
+        OidcAuthorizationPlugin plugin = new OidcAuthorizationPlugin();
+        plugin.configure(OidcConfig.from(policy()), validator, users);
+
+        LoginStatus status = plugin.authorizeUser("admin", ticketFor(plugin, "header.aaa.sig"));
+        assertEquals(Status.FAIL, status.getStatus());
+        assertEquals("SSO sign-in was rejected.", status.getMessage());
+        verifyNoInteractions(users);
+
+        assertEquals("SSO assertion was already used.", plugin.authorizeUser("jdoe", ticketFor(plugin, "header.aaa.sig")).getMessage(),
+                "a refused presentation still spends the token");
+    }
+
+    @Test
+    void aJwtPresentedUnderAnotherAccountsNameIsRefused() throws Exception {
+        OidcTokenValidator validator = mock(OidcTokenValidator.class);
+        acceptAll(validator);
+        UserController users = directory(true);
+        OidcAuthorizationPlugin plugin = jwtPlugin(validator, users);
+
+        LoginStatus status = plugin.authorizeUser("admin", "oidc:jwt:header.aaa.sig");
+        assertEquals(Status.FAIL, status.getStatus());
+        assertEquals("SSO sign-in was rejected.", status.getMessage());
+        verifyNoInteractions(users);
+
+        assertEquals(Status.SUCCESS, plugin.authorizeUser("jdoe", "oidc:jwt:header.bbb.sig").getStatus(),
+                "the token's own user still signs in");
+    }
+
+    /**
+     * A client that sends no username — an old web client, a hand-built
+     * request — does not fall back to the token's user. The name is part of
+     * the credential: without it the login is refused, before the directory is
+     * touched, for a ticket and a jwt: token alike.
+     */
+    @Test
+    void aMissingUsernameIsRefusedRatherThanFilledIn() throws Exception {
+        OidcTokenValidator validator = mock(OidcTokenValidator.class);
+        acceptAll(validator);
+        UserController users = directory(true);
+        OidcAuthorizationPlugin plugin = jwtPlugin(validator, users);
+
+        String[] missing = { null, "", " " };
+        for (int i = 0; i < missing.length; i++) {
+            LoginStatus ticket = plugin.authorizeUser(missing[i], ticketFor(plugin, "header.ticket" + i + ".sig"));
+            assertEquals(Status.FAIL, ticket.getStatus(), "ticket with username [" + missing[i] + "]");
+            assertEquals("SSO sign-in was rejected.", ticket.getMessage());
+            LoginStatus jwt = plugin.authorizeUser(missing[i], "oidc:jwt:header.jwt" + i + ".sig");
+            assertEquals(Status.FAIL, jwt.getStatus(), "jwt with username [" + missing[i] + "]");
+            assertEquals("SSO sign-in was rejected.", jwt.getMessage());
+        }
+        verifyNoInteractions(users);
+    }
+
+    /**
+     * No placeholder is exempt: an engine user can be named {@code oidc}, and
+     * an IdP claim can produce that name through JIT. Nor a case variant: the
+     * mapped name is already lower-cased, and a looser match could let an
+     * engine with case-insensitive lookups resolve a different account.
+     */
+    @Test
+    void neitherAPlaceholderNorACaseVariantOfTheUsernameIsAccepted() throws Exception {
+        OidcTokenValidator validator = mock(OidcTokenValidator.class);
+        acceptAll(validator);
+        OidcAuthorizationPlugin plugin = jwtPlugin(validator, directory(true));
+
+        assertEquals(Status.FAIL, plugin.authorizeUser("oidc", "oidc:jwt:header.aaa.sig").getStatus());
+        assertEquals(Status.FAIL, plugin.authorizeUser("JDoe", "oidc:jwt:header.bbb.sig").getStatus());
+        assertEquals(Status.FAIL, plugin.authorizeUser(null, "oidc:jwt:header.ccc.sig").getStatus());
+    }
+
+    /* ---- a restart does not bring spent tokens back ---------------------- */
+
+    @Test
+    void directIssueTimeMustBeStrictlyAfterTheStartupCutoff() throws Exception {
+        // NumericDate uses whole seconds. Align startup to exercise exact equality.
+        long started = (System.currentTimeMillis() / 1000) * 1000 - 62_000;
+        OidcTokenValidator validator = mock(OidcTokenValidator.class);
+        String before = "header.before.sig";
+        String at = "header.at.sig";
+        String after = "header.after.sig";
+        when(validator.validateAccessToken(before)).thenReturn(grantFor(before, new Date(started + 59_000)));
+        when(validator.validateAccessToken(at)).thenReturn(grantFor(at, new Date(started + 60_000)));
+        when(validator.validateAccessToken(after)).thenReturn(grantFor(after, new Date(started + 61_000)));
+        Properties p = jwtPolicy();
         p.setProperty("clock-skew-seconds", "0");
-        assertEquals(300_000L, OidcAuthorizationPlugin.replayTtlMillis(OidcConfig.from(p)));
+        UserController users = directory(true);
+        OidcAuthorizationPlugin plugin = new OidcAuthorizationPlugin();
+        plugin.configure(OidcConfig.from(p), validator, users);
+        plugin.startedAt(started);
+
+        for (String token : new String[] { before, at }) {
+            LoginStatus status = plugin.authorizeUser("jdoe", "oidc:jwt:" + token);
+            assertEquals(Status.FAIL, status.getStatus(), token);
+            assertEquals("SSO sign-in was rejected.", status.getMessage(), token);
+        }
+        verifyNoInteractions(users);
+
+        assertEquals(Status.SUCCESS, plugin.authorizeUser("jdoe", "oidc:jwt:" + after).getStatus());
+    }
+
+    /**
+     * A ticket cannot carry a spent token: the callback got the token behind it
+     * from the provider's token endpoint by redeeming a single-use code, and
+     * tickets do not survive a restart. So the cutoff does not apply, and a
+     * provider clock running behind does not refuse real browser sign-ins in
+     * the first minute after a restart.
+     */
+    @Test
+    void aTicketIsNotSubjectToTheStartupCutoff() throws Exception {
+        long started = System.currentTimeMillis();
+        OidcTokenValidator validator = mock(OidcTokenValidator.class);
+        when(validator.validate(any())).thenReturn(claimsIssuedAt(new Date(started - 10_000)));
+        OidcAuthorizationPlugin plugin = new OidcAuthorizationPlugin();
+        plugin.configure(OidcConfig.from(policy()), validator, directory(true));
+        plugin.startedAt(started);
+
+        LoginStatus status = plugin.authorizeUser("jdoe", ticketFor(plugin, "header.aaa.sig"));
+        assertEquals(Status.SUCCESS, status.getStatus());
+        assertEquals("jdoe", status.getUpdatedUsername());
+    }
+
+    /**
+     * Stopping the plugin drops outstanding tickets, but not the record of
+     * spent tokens: forgetting those is what would let one sign in again.
+     */
+    @Test
+    void aSpentTokenStaysSpentAcrossStop() throws Exception {
+        OidcTokenValidator validator = mock(OidcTokenValidator.class);
+        acceptAll(validator);
+        OidcAuthorizationPlugin plugin = jwtPlugin(validator, directory(true));
+
+        assertEquals(Status.SUCCESS, plugin.authorizeUser("jdoe", "oidc:jwt:header.aaa.sig").getStatus());
+        String pending = ticketFor(plugin, "header.bbb.sig");
+        plugin.stop();
+
+        assertEquals("SSO assertion was already used.", plugin.authorizeUser("jdoe", "oidc:jwt:header.aaa.sig").getMessage());
+        assertEquals("SSO sign-in expired or was already used. Try again.", plugin.authorizeUser("jdoe", pending).getMessage(),
+                "stop() still drops outstanding tickets");
+    }
+
+    @Test
+    void loginUsesTheSamePolicyBeforeAndAfterTokenValidation() throws Exception {
+        OidcTokenValidator validator = mock(OidcTokenValidator.class);
+        OidcAuthorizationPlugin plugin = new OidcAuthorizationPlugin(FakeCipher::new, new Slot());
+        plugin.configure(OidcConfig.from(jwtPolicy()), validator, directory(true));
+        plugin.startedAt(LONG_AGO);
+        Properties replacement = jwtPolicy();
+        replacement.setProperty("username-prefix", "new-");
+        when(validator.validateAccessToken(any())).thenAnswer(call -> {
+            plugin.persistAndApply(replacement);
+            return grantFor(call.getArgument(0), new Date());
+        });
+
+        // The first request captured the old mapper. A normal save publishes
+        // the replacement while its validation is still in progress.
+        LoginStatus outcome = plugin.authorizeUser("jdoe", "oidc:jwt:header.user.sig");
+        assertEquals(Status.SUCCESS, outcome.getStatus());
+        assertEquals("jdoe", outcome.getUpdatedUsername());
+        assertEquals("new-", plugin.policy().config().usernamePrefix());
+    }
+
+    @Test
+    void wideningThePolicyKeepsTheOriginalDirectSpend() throws Exception {
+        AtomicLong clock = new AtomicLong(1_700_000_000_000L);
+        OidcAuthorizationPlugin plugin = new OidcAuthorizationPlugin(
+                FakeCipher::new, new Slot(), new ReplayCache(clock::get));
+        plugin.startedAt(LONG_AGO);
+        OidcTokenValidator validator = mock(OidcTokenValidator.class);
+        String token = "header.onegrant.sig";
+        when(validator.validateAccessToken(token)).thenReturn(grantFor(token, new Date(clock.get())));
+        Properties settings = jwtPolicy();
+        settings.setProperty("max-token-age-seconds", "5");
+        settings.setProperty("clock-skew-seconds", "0");
+        plugin.configure(OidcConfig.from(settings), validator, directory(true));
+
+        assertEquals(Status.SUCCESS, plugin.authorizeUser("jdoe", "oidc:jwt:" + token).getStatus());
+        clock.addAndGet(10_000L);
+        settings.setProperty("max-token-age-seconds", "120");
+        plugin.configure(OidcConfig.from(settings), validator);
+        assertEquals("SSO assertion was already used.", plugin.authorizeUser("jdoe", "oidc:jwt:" + token).getMessage());
     }
 
     /* ---- SSO-managed accounts have no local way in ----------------------- */

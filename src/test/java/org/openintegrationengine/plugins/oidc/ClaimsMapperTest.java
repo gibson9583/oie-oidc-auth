@@ -7,6 +7,7 @@
 package org.openintegrationengine.plugins.oidc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.util.List;
@@ -47,6 +48,21 @@ class ClaimsMapperTest {
         assertEquals("jdoe@example.test", identity.profile().getEmail());
         assertEquals("Jane van", identity.profile().getFirstName());
         assertEquals("Doe", identity.profile().getLastName());
+    }
+
+    /**
+     * Without the name claim the names stay empty. A given_name or family_name
+     * the database cannot store must not block the account insert.
+     */
+    @Test
+    void leavesNamesEmptyWithoutTheNameClaim() throws Exception {
+        ClaimsMapper.Identity identity = new ClaimsMapper().map(
+                claims().claim("preferred_username", "jdoe")
+                        .claim("given_name", "Jane")
+                        .claim("family_name", "𠮷").build(),
+                config(""));
+        assertNull(identity.profile().getFirstName());
+        assertNull(identity.profile().getLastName());
     }
 
     @Test

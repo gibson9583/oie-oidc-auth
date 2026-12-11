@@ -151,6 +151,18 @@ class DiscoveryClientTest {
     }
 
     /**
+     * Entra (domain tenant, v1) and B2C report an issuer that is not the
+     * discovery URL. Tokens are still checked against the reported issuer.
+     */
+    @Test
+    void acceptsAnIssuerThatDiffersFromTheDiscoveryUrl() throws Exception {
+        String issuer = "https://sts.windows.net/00000000-0000-0000-0000-000000000000/";
+        discoveryBody = "{\"issuer\":\"" + issuer + "\",\"jwks_uri\":\"" + base + "/jwks\"}";
+        DiscoveryClient client = new DiscoveryClient();
+        assertEquals(issuer, client.get(config(0)).issuer());
+    }
+
+    /**
      * "Test connection" reports what it verified, so it must not count keys that
      * cannot verify anything. A JWKS of encryption-only or symmetric keys is
      * reachable and parses, yet every real login still fails — reporting those
